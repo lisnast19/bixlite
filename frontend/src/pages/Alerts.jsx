@@ -474,6 +474,33 @@ function AlertRow({ a, onWhy, onClin }) {
   );
 }
 
+// facilities whose final denial rate (after resubmissions, latest settled encounter month) is above 10%
+function DenialRateCards({ items, onPick }) {
+  const list = items.filter((a) => a.type === "denial_rate_10").sort((a, b) => b.rate_pct - a.rate_pct);
+  if (!list.length) return null;
+  const mon = (m) => (m ? new Date(m + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" }) : "");
+  return (
+    <section className="space-y-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-display text-base font-bold text-ink">{list.length} facilit{list.length === 1 ? "y" : "ies"} above 10% denial</h2>
+        <p className="text-xs text-slate-500">Final denial rate after resubmissions, latest settled encounter month</p>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {list.map((a) => (
+          <button key={a.facility_id} onClick={() => onPick(a.facility_name)} title={a.detail}
+            className={`gh-card relative overflow-hidden p-4 text-left transition hover:shadow-md ${a.rate_pct > 15 ? "border-l-4 border-l-denied" : "border-l-4 border-l-pending"}`}>
+            <p className="truncate text-sm font-semibold text-ink">{a.facility_name}</p>
+            <p className={`mt-1 font-display text-3xl font-bold tabular-nums ${a.rate_pct > 15 ? "text-denied" : "text-pending"}`}>{a.rate_pct}%</p>
+            <p className="text-xs text-slate-500">final denial · {mon(a.month)}</p>
+            {a.detail && <p className="mt-2 line-clamp-3 text-xs text-slate-600">{a.detail}</p>}
+            <p className="mt-2 text-xs font-semibold text-ghaf-700">Show this facility's alerts →</p>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export default function Alerts() {
   const [data, setData] = useState(null);
   const [err, setErr] = useState(null);
@@ -552,6 +579,8 @@ export default function Alerts() {
             <Stat label="Resubmission deadlines in 7 days" value={`${fmt(summary.wkLines)} lines`} sub={`AED ${fmt(summary.wkAmt)} new denials to resubmit (RA + 21 days)`}
               tone={summary.wkLines ? "border-l-4 border-l-pending" : ""} />
           </div>
+
+          <DenialRateCards items={all} onPick={(name) => setFac(name)} />
 
           <details className="gh-card p-4 text-sm text-slate-700">
             <summary className="cursor-pointer font-medium text-ink">How denials are handled (DHA SN 03/2019)</summary>

@@ -178,49 +178,6 @@ function CycleChart({ data }) {
 }
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
-// facilities whose final denial rate (after resubmissions, latest settled encounter month) is above 10%
-function DenialFlagStrip({ facilityId }) {
-  const [flags, setFlags] = useState(null);
-  useEffect(() => {
-    apiClient.get("/alerts", { timeout: 180000 })
-      .then((r) => setFlags(r.data.items.filter((a) => a.type === "denial_rate_10")))
-      .catch(() => setFlags([]));
-  }, []);
-  const list = (flags || []).filter((a) => !facilityId || String(a.facility_id) === String(facilityId))
-    .sort((a, b) => b.rate_pct - a.rate_pct);
-  if (!list.length) return null;
-  const mon = (m) => (m ? new Date(m + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short" }) : "");
-  return (
-    <div className="relative overflow-hidden rounded-2xl border border-denied/20 bg-gradient-to-r from-denied/[0.09] via-denied/[0.04] to-white p-4 pl-5 sm:p-5 sm:pl-6">
-      <div className="absolute inset-y-0 left-0 w-1 bg-denied" />
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-denied text-white">
-          <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-            <path d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </span>
-        <div className="min-w-0 flex-1">
-          <p className="font-display text-sm font-bold text-ink">{list.length} facilit{list.length === 1 ? "y" : "ies"} above 10% denial</p>
-          <p className="text-xs text-slate-600">Final denial rate, latest settled encounter month</p>
-        </div>
-        <Link to="/alerts" className="rounded-full bg-white px-3 py-1.5 text-xs font-semibold text-denied ring-1 ring-denied/25 hover:bg-denied hover:text-white">
-          Facility alerts →
-        </Link>
-      </div>
-      <div className="mt-3 flex flex-wrap gap-2">
-        {list.map((a) => (
-          <Link key={a.facility_id} to={`/alerts`} title={a.detail}
-            className="inline-flex max-w-full items-center gap-2 rounded-full bg-white px-3 py-1 text-xs text-slate-700 ring-1 ring-hairline hover:ring-denied/40">
-            <span className="truncate">{a.facility_name}</span>
-            <b className={`tabular-nums ${a.rate_pct > 15 ? "text-denied" : "text-pending"}`}>{a.rate_pct}%</b>
-            <span className="text-slate-400">{mon(a.month)}</span>
-          </Link>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 export default function Dashboard() {
   const P = useMemo(presets, []);
   const [facilities, setFacilities] = useState([]);
@@ -317,7 +274,6 @@ export default function Dashboard() {
         ))}
       </div>
 
-      <DenialFlagStrip facilityId={facilityId} />
 
       {/* ── Tabs (segmented control) ── */}
       <div className="max-w-full overflow-x-auto">
