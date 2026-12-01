@@ -101,7 +101,8 @@ def save_tracking(body: TrackingBatch, db: Session = Depends(get_db), user: User
         allowed = {"claim_id", "activity_id", "ra_date", "facility_reply", "status"}
         updates = [{k: v for k, v in u.items() if k in allowed} for u in updates]
         if any(u.get("status") not in (None, "Facility replied", "Collect from patient", "Facility discussing with payer",
-                                  rw.RECON_AGREED, "Not agreed with payer (write-off)") for u in updates):
+                                  rw.RECON_AGREED, "Not agreed with payer (write-off)",
+                                  "Write-off confirmed (facility)") for u in updates):
             raise HTTPException(status_code=403, detail="Facility users can only reply")
     try:
         n = rw.save_tracking(db, body.facility_id, updates, user.email)
@@ -179,12 +180,27 @@ def add_playbook(body: PlaybookIn, db: Session = Depends(get_db), user: User = D
     return _pb_out(p)
 
 
+@router.get("/export-licence-late")
+def export_licence_late(facility_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Clinician-licence denials not resubmitted within 21 days: late resubmission with intimation to the payer."""
+    _check_facility(user, facility_id)
+    from ..services import licence_late
+    fac = db.get(Facility, facility_id)
+    if not fac:
+        raise HTTPException(status_code=404, detail="Facility not found")
+    wb = licence_late.to_workbook(fac.facility_name, licence_late.items(db, facility_id))
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    name = f"Licence_Late_Resubmission_{fac.facility_code}.xlsx"
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 @router.get("/export")
 def export(facility_id: int, audience: str = "ghaf", db: Session = Depends(get_db),
            user: User = Depends(get_current_user)):
     _check_facility(user, facility_id)
-    if audience not in ("ghaf", "facility", "reconciliation"):
-        raise HTTPException(status_code=400, detail="audience must be ghaf, facility or reconciliation")
+    if audience not in ("ghaf", "facility", "reconciliation", "recoverability"):
+        raise HTTPException(status_code=400, detail="audience must be ghaf, facility, reconciliation or recoverability")
     if _is_facility_user(user) and audience == "ghaf":
         audience = "facility"
     fac = db.get(Facility, facility_id)
@@ -193,7 +209,8 @@ def export(facility_id: int, audience: str = "ghaf", db: Session = Depends(get_d
     data = rw.build_worklist(db, facility_id)
     wb = rw.to_workbook(fac.facility_name, data, audience)
     buf = io.BytesIO(); wb.save(buf); buf.seek(0)
-    label = {"ghaf": "Resub_Worklist_Ghaf", "facility": "Resub_Facility_Requests", "reconciliation": "Reconciliation"}[audience]
+    label = {"ghaf": "Resub_Worklist_Ghaf", "facility": "Resub_Facility_Requests", "reconciliation": "Reconciliation",
+             "recoverability": "Recoverability"}[audience]
     name = f"{label}_{fac.facility_code}.xlsx"
     return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})

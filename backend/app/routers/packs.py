@@ -79,8 +79,14 @@ CATALOG = {
                        "help": "Open claims awaiting remittance, one sheet per receiver",
                        "fields": ["date_range"]},
     "reconciliation": {"section": "worklists", "label": "Reconciliation workbooks",
-                       "help": "Denied resubmissions eligible for reconciliation, one sheet per receiver",
+                       "help": "Reconcilable lines only (with suggested remarks), one sheet per receiver, plus a 'Needs facility check' sheet",
                        "fields": ["date_range"]},
+    "recoverability": {"section": "worklists", "label": "Recoverability workbook",
+                       "help": "Reconciliation-stage denials routed: recover from payer, from member, write-off (facility sign-off), facility check",
+                       "fields": ["date_range"]},
+    "licence_late":   {"section": "worklists", "label": "Licence late resubmission",
+                       "help": "Clinician-licence denials not resubmitted within 21 days: late resubmission with intimation to the payer",
+                       "fields": []},
     "resub":          {"section": "worklists", "label": "Resubmission worklist",
                        "help": "Ghaf and facility versions of the resubmission worklist",
                        "fields": []},
@@ -124,7 +130,7 @@ def _command(kind: str, fac: Facility, p: dict) -> tuple[list[str], str]:
     if kind == "half_yearly":
         h = need("period", r"(H1|H2|FY)-\d{4}|\d{4}-\d{2}:\d{4}-\d{2}", "Period must be H1-YYYY, H2-YYYY, FY-YYYY or YYYY-MM:YYYY-MM")
         return ["half_yearly_report_generator.py", "--period", h], h
-    if kind in ("followup", "reconciliation", "clinician_ledger"):
+    if kind in ("followup", "reconciliation", "recoverability", "clinician_ledger"):
         d0 = need("date_from", r"\d{4}-\d{2}-\d{2}", "From date required")
         d1 = need("date_to", r"\d{4}-\d{2}-\d{2}", "To date required")
         if kind == "clinician_ledger":
@@ -132,6 +138,8 @@ def _command(kind: str, fac: Facility, p: dict) -> tuple[list[str], str]:
         return ["receiver_workbooks.py", kind, "--facility", fac.facility_code, "--from", d0, "--to", d1], f"{d0} to {d1}"
     if kind == "resub":
         return ["resub_worklist.py"], date.today().isoformat()
+    if kind == "licence_late":
+        return ["receiver_workbooks.py", "licence_late", "--facility", fac.facility_code], date.today().isoformat()
     if kind == "recall_audit":
         folder = re.sub(r"[^A-Za-z0-9]+", "_", fac.facility_name).strip("_")[:40]
         lic = (fac.license_id or "").split("/")[0].strip()

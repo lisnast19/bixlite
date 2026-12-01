@@ -18,7 +18,7 @@ CONSULT = re.compile(r"^(9|10|11)(\.\d+)?$")
 _CODE = r"(?:\d{4,5}|[A-Z]\d{4}|\d{4}-\d{6}-\d{4}|\d{1,2}(?:\.\d{1,2})?)"
 _LIST = re.compile(r"[\{\[]\s*(" + _CODE + r"(?:\s*,\s*" + _CODE + r")*)\s*[\}\]]")
 _PREFIX = re.compile(r"^\s*\(?(" + _CODE + r")\)?\s*[-–)]\s*")
-_SPLIT = re.compile(r"\s*(?:~|\|\||\n|;|(?<=[\}\]]),\s*|,\s*(?=\[)|,\s*(?=[A-Z][a-z]))\s*")
+_SPLIT = re.compile(r"\s*(?:~|\|\||\n|;|(?<=[\}\]]),\s*|,\s*(?=\[)|,\s*(?=[A-Z][a-z])|(?<=[\}\]])\s+(?=[A-Z]))\s*")
 
 
 def _norm(c: str) -> str:
@@ -93,12 +93,17 @@ _RULES: List[Tuple[str, str]] = [
     (r"within the period of ip admission|during (ip|inpatient) admission", "Inpatient overlap"),
     (r"does not exist in provider agreement|not in (the )?provider agreement|not part of (the )?contract", "Contract & tariff"),
     (r"waiting period|could not identify the payer|member not covered", "Coverage / eligibility"),
+    (r"(kindly |please )?(provide|submit|send|attach)\b.{0,60}(report|result|document|record|information|notes|details|onset)|"
+     r"documents? submitted insufficient|additional information", "Documents"),
     (r"too frequent|repeated too|too soon", "FREQ"),
     (r"does not match with any of the diagnosis|cpts? does not match|does not match (the )?prescribed diagnosis|"
      r"services does not match", "Medical necessity"),
-    (r"bundl|cannot be billed together|excludes ?1|mue value|primary diagnosis|principal diagnosis|coding guideline|"
-     r"remove the chronic icd|code does not exist|not found in fdb|cannot be billed for adult|not allowed with the service code",
-     "Coding"),
+    (r"mue value|medically unlikely|units? exceed|quantity exceed", "Coding — MUE (units)"),
+    (r"excludes ?1|excludes one", "Coding — Excludes-1"),
+    (r"bundl|cannot be billed together|not allowed with the service code|mutually exclusive", "Coding — bundling"),
+    (r"primary diagnosis|principal diagnosis|coding guideline|remove the chronic icd|definite diagnosis found",
+     "Coding — principal diagnosis"),
+    (r"code does not exist|not found in fdb|cannot be billed for adult", "Coding"),
     (r"approved/settled the service as per the agreed tariff", "Contract & tariff"),
     (r"duplicat", "Duplicate"),
     (r"more than agreed tariff|claimed amount|price", "Contract & tariff"),
@@ -109,7 +114,7 @@ _RULES: List[Tuple[str, str]] = [
     (r"not covered|not eligible|eligib|member id is not validated|exclusion|excluded|benefit", "Coverage / eligibility"),
 ]
 # category from the denial code when the payer's reason does not say (blank / generic)
-CODE_FALLBACK = [(r"^MNEC-005", "Medical necessity — frequency"), (r"^CLAI-012", "CLAI012"), (r"^COPY", "Patient share"), (r"^CLAI-014", "Resubmission type error"), (r"^CLAI-018", "Recalled by provider"),
+CODE_FALLBACK = [(r"^TIME-002", "Documents"), (r"^PRCE-010", "Coding — bundling"), (r"^MNEC-005", "Medical necessity — frequency"), (r"^CLAI-012", "CLAI012"), (r"^COPY", "Patient share"), (r"^CLAI-014", "Resubmission type error"), (r"^CLAI-018", "Recalled by provider"),
                  (r"^CLAI-017", "Coverage / eligibility"), (r"^CLAI-013", "Coding"), (r"^SURC", "Medical necessity"),
                  (r"^WRNG", "Wrong receiver"), (r"^TIME-001", "Late submission")]
 CLAIM_WIDE = {"Clinician licence", "Late submission", "Coverage / eligibility", "Inpatient overlap"}
@@ -138,7 +143,8 @@ def classify(reason: str, act: str, code_category: str, denial_code: str = "") -
         return (code_category if code_category != "Consultation visit rules" else "Medical necessity"), "", True
     if generic:   # claim-wide reasons that deny every line whatever else is said about it
         g = _match(" ~ ".join(generic), act)
-        if g in CLAIM_WIDE:
+        if g in CLAIM_WIDE and not (g == "Late submission" and denial_code
+                                    and not (denial_code or "").upper().startswith("TIME-001")):
             return g, " ~ ".join(generic), False
     for group in (mine, generic):
         if group:

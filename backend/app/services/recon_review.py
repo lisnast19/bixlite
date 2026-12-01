@@ -37,6 +37,10 @@ WRITE_OFF = "Write-off"
 COLLECT = "Collect from patient"
 RECON = "Reconciliation request"
 CHECK = "Check, then decide"
+# recovery route per recommended action
+ROUTE = {RECON: "Recover from payer", COLLECT: "Recover from member", WRITE_OFF: "Write-off",
+         CHECK: "Needs facility check"}
+ROUTES = ["Recover from payer", "Needs facility check", "Recover from member", "Write-off"]
 
 _FACTS_SQL = text("""
 SELECT DISTINCT ON (c.claim_id) c.id, c.claim_id, c.member_id, c.encounter_start, c.clinician_id, c.clinician_name,
@@ -132,6 +136,7 @@ def _verdict(item, level: str, outcome: str, why: str, remark: Optional[str]) ->
     item["recon_outcome"] = outcome
     item["recon_why"] = why
     item["recon_remark"] = remark
+    item["recon_route"] = ROUTE[outcome]
     if outcome != RECON:
         item["action"] = f"{outcome} — {why}"
     if level == "Low":
@@ -293,10 +298,12 @@ def _review_one(x: dict, f, adesc: str, paid, lic_paid: Optional[dict] = None) -
 
     # ── panel composition (e.g. lipid panel must include ...) ──
     if cat == "Coding — panel composition":
-        _cat(x, "Coding — panel composition", "Payer reason is the panel definition (coding), not approval or price.")
-        return _verdict(x, "Low", WRITE_OFF,
-                        "Panel code billed without all required components; payer pays the components only. "
-                        "Write off and bill the components in future.", None)
+        why_panel = (f"{for_dx}" if sup else f"the clinical presentation ({pdx})")
+        return _verdict(x, "Medium", RECON,
+                        "Panel billed as a panel: reconcile with the clinical reason the full panel was required.",
+                        f"The panel {svc} on {date} was rendered as a complete panel because the full profile was "
+                        f"clinically required for {why_panel}, as documented in the attached notes; all components "
+                        f"were performed. {B2B}")
 
     # ── patient share ──
     if cat == "Patient share" or (code.startswith("COPY") and not reason.strip()):
@@ -335,10 +342,13 @@ def _review_one(x: dict, f, adesc: str, paid, lic_paid: Optional[dict] = None) -
         if cat != "Medical necessity — alternative service":
             _cat(x, "Medical necessity", "Payer reason is medical necessity.")
         m = mnec_evidence._match(act, dx_codes)
-        if not m:
-            return _verdict(x, "Low", WRITE_OFF,
-                            f"Payer is likely correct: no diagnosis on the claim ({', '.join(dx_codes) or 'none'}) "
-                            f"supports {act}. Reconcile only if the case sheet documents an indication.", None)
+        if not m:   # no guideline link: reconcile on clinical necessity with a GENERAL remark (soft B to B line)
+            return _verdict(x, "Low", RECON,
+                            f"No diagnosis on the claim ({', '.join(dx_codes) or 'none'}) is linked to {act} by the "
+                            f"guidelines — payer likely right. Reconciled with the general clinical-necessity remark "
+                            f"(identifies a soft B to B claim; expect partial settlement).",
+                            "The service was rendered based on clinical necessity. Kindly consider for settlement on a "
+                            "B to B basis. Awaiting your confirmation to proceed with Resub under Reconciliation.")
         return _verdict(x, "Medium", RECON, f"Supported: {m[0]} ({m[2]}) — {m[1]}.",
                         f"The service {svc} was rendered on {date} for {for_dx}, as recommended by the {m[1]}; "
                         f"the clinical notes are attached. {B2B}")
@@ -375,9 +385,36 @@ def _review_one(x: dict, f, adesc: str, paid, lic_paid: Optional[dict] = None) -
                         f"eligibility proof is attached. {B2B}")
 
     # ── coding (bundling, Excludes-1, MUE, diagnosis-procedure mismatch) ──
+    if cat == "Coding — MUE (units)":
+        return _verdict(x, "Medium", CHECK,
+                        f"MUE: units of {act} above the payer's medically-unlikely limit. Check the units against the "
+                        f"notes — if over-billed, correct the quantity; if every unit was rendered, reconcile with the "
+                        f"count and reason.",
+                        f"All units of {svc} billed on {date} were rendered as documented (number of units / sites / "
+                        f"sessions recorded in the attached notes) for {for_dx}. {B2B}")
+    if cat == "Coding — Excludes-1":
+        others = ", ".join(_dxs(c) for c in dx_codes[:4]) or pdx
+        return _verdict(x, "Medium", CHECK,
+                        f"Excludes-1: two diagnoses on the claim ({', '.join(dx_codes[:4])}) are not normally coded "
+                        f"together. Check the notes — drop the excluded code if it was not a separate condition; if both "
+                        f"were separate, documented conditions, reconcile.",
+                        f"The diagnoses on the claim ({others}) are separate conditions, each documented independently "
+                        f"in the attached notes; the service {svc} on {date} was rendered for {for_dx}. {B2B}")
+    if cat == "Coding — bundling":
+        return _verdict(x, "Medium", CHECK,
+                        f"Bundling: {act} is treated as included in another service on the claim. Reconcile only if it "
+                        f"was a separate, distinct procedure (different site / session); otherwise write off.",
+                        f"The service {svc} on {date} was a separate and distinct procedure from the other service on "
+                        f"the claim (different site / session), as documented in the attached notes. {B2B}")
+    if cat == "Coding — principal diagnosis":
+        return _verdict(x, "Medium", CHECK,
+                        "Principal diagnosis questioned: check the sequencing / specificity against the notes; correct "
+                        "the principal diagnosis if needed, then reconcile.",
+                        f"The principal diagnosis {pdx} reflects the reason for the visit as documented; the service "
+                        f"{svc} on {date} was rendered for {for_dx}. {B2B}")
     if cat == "Coding":
-        return _verdict(x, "Low", CHECK, "Coding denial: correct the coding if the payer is right (bundled / "
-                        "mismatched codes are not recoverable as billed); reconcile only if the coding was correct.",
+        return _verdict(x, "Low", CHECK, "Coding denial: correct the coding if the payer is right; reconcile only if "
+                        "the coding was correct.",
                         f"The service {svc} on {date} was coded as per the clinical documentation for {for_dx}. {B2B}")
 
     # ── duplicate (not already paid) ──
@@ -386,6 +423,10 @@ def _review_one(x: dict, f, adesc: str, paid, lic_paid: Optional[dict] = None) -
                         f"The service {svc} on {date} was a separate service for {for_dx}, not a duplicate, as "
                         f"documented in the attached notes. {B2B}")
 
+    if cat == "Documents":
+        return _verdict(x, "Medium", CHECK, "Payer asked for more information / documents. Facility to provide them "
+                        "(report, results, notes), then reconcile.",
+                        f"The requested documents for {svc} on {date} ({for_dx}) are attached. {B2B}")
     if cat == "Recalled by provider":
         return _verdict(x, "Low", WRITE_OFF, "Claim recalled / cancelled on the facility's request.", None)
     if cat == "Inpatient overlap":

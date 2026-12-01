@@ -39,9 +39,12 @@ STATUSES = [
     # reconciliation flow: Ghaf sends → facility takes it up with the payer → facility confirms → Ghaf resubmits
     "Sent to facility (reconciliation)", "Facility discussing with payer",
     "Agreed — resubmit as Reconciliation", "Not agreed with payer (write-off)",
+    # write-off needs the facility's sign-off: Ghaf proposes, the facility confirms
+    "Write-off proposed", "Write-off confirmed (facility)",
 ]
 CLOSED_BY_TEAM = ("Resubmitted", "Not resubmitting (write-off)", "Collect from patient",
-                  "Not agreed with payer (write-off)")
+                  "Not agreed with payer (write-off)", "Write-off confirmed (facility)")
+WRITE_OFF_PROPOSED = "Write-off proposed"
 RECON_AGREED = "Agreed — resubmit as Reconciliation"
 
 # (pattern, category, owner, facility_role, action, facility_request, documents, draft_comment)
@@ -683,7 +686,7 @@ def build_worklist(db: Session, fid: int, window: int = WINDOW_DAYS, recon_histo
             "claim_activities": r.claim_activities, "claim_net": float(r.claim_net or 0), "clinician": r.clinician_name, "member_id": r.member_id,
             "activity_code": r.activity_code, "denial_code": code,
             "denial_reason": (r.denial_desc or r.tpa_comments or "")[:400],
-            "_full_reason": " ".join(x for x in (r.denial_desc, r.tpa_comments) if x),
+            "_full_reason": " ~ ".join(dict.fromkeys(x.strip() for x in (r.denial_desc, r.tpa_comments) if x and x.strip())),
             "denied": round(denied, 2), "recovery_pct": round(p * 100), "expected_recovery": exp,
             "category": pb.category if pb else "Other", "owner": owner,
             "facility_role": pb.facility_role if pb else None,
@@ -855,11 +858,12 @@ CATEGORY_TEMPLATE.update({
 })
 
 
-def _category_block(ws, r0: int, rows: List[dict], title: str, WB, TEAL, Font) -> int:
+def _category_block(ws, r0: int, rows: List[dict], title: str, WB, TEAL, Font, full: bool = True) -> int:
     """Per-category summary (lines, denied, recoverability split) at row r0; returns the last row written."""
     ws.cell(r0, 1, title).font = Font(bold=True, color="1E6B75")
     hdr = ["Category", "Lines", "Denied (AED)", "High", "Medium", "Low (less recoverable)", "Write-off / collect (AED)"]
-    for j, h in enumerate(hdr, 1):
+    n = 7 if full else 5
+    for j, h in enumerate(hdr[:n], 1):
         c = ws.cell(r0 + 1, j, h); c.font = WB; c.fill = TEAL
     agg = defaultdict(lambda: [0, 0.0, 0, 0, 0, 0.0])
     for x in rows:
@@ -873,14 +877,61 @@ def _category_block(ws, r0: int, rows: List[dict], title: str, WB, TEAL, Font) -
     r = r0 + 1
     for cat, a in sorted(agg.items(), key=lambda kv: -kv[1][1]):
         r += 1
-        for j, v in enumerate([cat, a[0], round(a[1], 2), a[2], a[3], a[4], round(a[5], 2)], 1):
+        for j, v in enumerate([cat, a[0], round(a[1], 2), a[2], a[3], a[4], round(a[5], 2)][:n], 1):
             c = ws.cell(r, j, v)
             if j in (3, 7): c.number_format = "#,##0.00"
     r += 1
     tot = [sum(a[i] for a in agg.values()) for i in range(6)]
-    for j, v in enumerate(["Total", tot[0], round(tot[1], 2), tot[2], tot[3], tot[4], round(tot[5], 2)], 1):
+    for j, v in enumerate(["Total", tot[0], round(tot[1], 2), tot[2], tot[3], tot[4], round(tot[5], 2)][:n], 1):
         c = ws.cell(r, j, v); c.font = Font(bold=True)
         if j in (3, 7): c.number_format = "#,##0.00"
+    return r
+
+
+def _recoverability_summary(ws, r0: int, rows: List[dict], WB, TEAL, Font) -> int:
+    """Route totals, route x payer, route x category, top write-off reasons."""
+    routes = ["Recover from payer", "Needs facility check", "Recover from member", "Write-off"]
+    tot = sum(x["denied"] for x in rows) or 1
+
+    def hdr(r, cells):
+        for j, h in enumerate(cells, 1):
+            c = ws.cell(r, j, h); c.font = WB; c.fill = TEAL
+
+    def put(r, vals, bold=False):
+        for j, v in enumerate(vals, 1):
+            c = ws.cell(r, j, v)
+            if isinstance(v, float): c.number_format = "#,##0.00"
+            if bold: c.font = Font(bold=True)
+
+    r = r0
+    ws.cell(r, 1, "1. By recovery route").font = Font(bold=True, color="1E6B75"); r += 1
+    hdr(r, ["Route", "Lines", "Denied (AED)", "Share"])
+    for rt in routes:
+        rs = [x for x in rows if x.get("recon_route") == rt]
+        r += 1; put(r, [rt, len(rs), round(sum(x["denied"] for x in rs), 2), f"{sum(x['denied'] for x in rs) / tot * 100:.1f}%"])
+    r += 1; put(r, ["Total", len(rows), round(sum(x["denied"] for x in rows), 2), "100%"], True)
+
+    for title, key in (("2. Route by receiver (AED)", "receiver"), ("3. Route by category (AED)", "category")):
+        r += 2; ws.cell(r, 1, title).font = Font(bold=True, color="1E6B75"); r += 1
+        hdr(r, [key.capitalize()] + routes + ["Total"])
+        g = defaultdict(lambda: defaultdict(float))
+        for x in rows:
+            g[x.get(key) or "—"][x.get("recon_route")] += x["denied"]
+        for k, v in sorted(g.items(), key=lambda kv: -sum(kv[1].values())):
+            r += 1; put(r, [k] + [round(v.get(rt, 0.0), 2) for rt in routes] + [round(sum(v.values()), 2)])
+
+    r += 2; ws.cell(r, 1, "4. Write-off reasons").font = Font(bold=True, color="1E6B75"); r += 1
+    hdr(r, ["Category", "Reason (pattern)", "Lines", "Denied (AED)"])
+    w = defaultdict(lambda: [0, 0.0])
+    for x in rows:
+        if x.get("recon_route") == "Write-off":
+            why = re.sub(r"\(.*?\)|\b\d[\d./]*\b|[A-Z]\d{2}\.?\w*", "", (x.get("recon_why") or "")).split(".")[0]
+            k = (x.get("category") or "", re.sub(r"\s+", " ", why).strip()[:90])
+            w[k][0] += 1; w[k][1] += x["denied"]
+    for (cat, why), v in sorted(w.items(), key=lambda kv: -kv[1][1])[:15]:
+        r += 1; put(r, [cat, why, v[0], round(v[1], 2)])
+    for col, wd in zip("ABCDEF", [44, 22, 20, 20, 16, 14]):
+        ws.column_dimensions[col].width = max(ws.column_dimensions[col].width or 0, wd)
     return r
 
 
@@ -892,13 +943,17 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
     from openpyxl.utils import get_column_letter
 
     TEAL = PatternFill("solid", fgColor="1E6B75"); GREEN = PatternFill("solid", fgColor="8BC34A")
+    ROUTE_FILL = {"Recover from payer": PatternFill("solid", fgColor="E8F5E9"),
+                  "Needs facility check": PatternFill("solid", fgColor="FFF4D6"),
+                  "Recover from member": PatternFill("solid", fgColor="E3F1F3"),
+                  "Write-off": PatternFill("solid", fgColor="FDE2DE")}
     URG = PatternFill("solid", fgColor="FDE2C4"); NEWF = PatternFill("solid", fgColor="E3F1F3")
     DONE = PatternFill("solid", fgColor="E8F5E9"); GREY = PatternFill("solid", fgColor="EEEEEE")
     THIN = Border(bottom=Side(style="thin", color="DDDDDD"))
     WB = Font(bold=True, color="FFFFFF")
     WIDE = {"Denial Reason", "Action", "Rate Basis", "Suggested Remark to Payer",
             "Outcome with Payer (Agreed / Not agreed, date)", "What We Need From You", "Documents to Attach",
-            "Draft Resubmission Comment", "Remarks", "Facility Reply"}
+            "Draft Resubmission Comment", "Remarks", "Facility Reply", "Why"}
 
     items = data["items"]
     # denied activities per claim (same RA) vs activities claimed
@@ -911,26 +966,59 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
     wb = openpyxl.Workbook()
 
     if audience == "reconciliation":
+        # only lines worth taking to the payer; "Check" lines on their own sheet; write-off / member lines are in
+        # the Recoverability workbook
         cols = [("Claim ID", "claim_id"), ("Activity ID", "activity_id"), ("Denied / Claimed Activities", "denied_of"),
                 ("Treatment Date", "treatment_date"), ("RA Date", "ra_date"), ("Receiver", "receiver"), ("Payer", "payer"), ("Member ID", "member_id"),
                 ("Auth ID", "authorization_id"), ("Clinician", "clinician"), ("Activity Code", "activity_code"),
                 ("Denial Code", "denial_code"), ("Denial Reason", "denial_reason"), ("Denied (AED)", "denied"),
-                ("Category", "category"), ("Claim Valid Until (24 months)", "valid_until"),
+                ("Category", "category"), ("Recoverability", "recon_recoverability"), ("Why", "recon_why"),
+                ("Claim Valid Until (24 months)", "valid_until"),
                 ("Suggested Remark to Payer", "recon_remark"),
                 ("Outcome with Payer (Agreed / Not agreed, date)", "facility_reply")]
-        recon = [x for x in items if x["bucket"] == "reconciliation"]
+        recon_all = [x for x in items if x["bucket"] == "reconciliation"]
+        lvl = {"High": 0, "Medium": 1, "Low": 2}
+        recon = sorted([x for x in recon_all if x.get("recon_route", "Recover from payer") == "Recover from payer"],
+                       key=lambda x: (x["receiver"] or "", lvl.get(x.get("recon_recoverability"), 3), x["claim_id"]))
+        check = [x for x in recon_all if x.get("recon_route") == "Needs facility check"]
+        excluded = [x for x in recon_all if x.get("recon_route") in ("Write-off", "Recover from member")]
         by_rcv = defaultdict(list)
         for x in recon:
             by_rcv[x["receiver"] or "—"].append(x)
-        sheets = [("All Reconciliation", sorted(recon, key=lambda x: (x["receiver"] or "", x["claim_id"])), lambda x: None)]
+        sheets = [("All Reconciliation", recon, lambda x: None)]
         for rcv, rs in sorted(by_rcv.items(), key=lambda kv: -sum(x["denied"] for x in kv[1])):
             sheets.append((re.sub(r"[\\/*?:\[\]]", "", rcv)[:31], rs, lambda x: None))
+        if check:
+            sheets.append(("Needs facility check", sorted(check, key=lambda x: (x["receiver"] or "", x["claim_id"])),
+                           lambda x: None))
         team_from = len(cols) - 1
-        intro = (f"{facility_name} — claims eligible for reconciliation (denied again after resubmission). "
-                 f"Please take these up with the payer. Once mutually agreed, record the outcome and date in the "
-                 f"last column and inform Ghaf — we will then resubmit under type 'Reconciliation'. "
-                 f"As per DHA SN 03/2019, reconciliation needs agreement with the payer (3.10.1) and has no 21-day "
-                 f"limit (3.10.4); claims stay valid for 24 months from submission (3.10.5).")
+        intro = (f"{facility_name} — reconcilable claims (denied again after resubmission) to take up with the payer: "
+                 f"{len(recon)} lines, AED {sum(x['denied'] for x in recon):,.2f}. Use the suggested remark; once mutually "
+                 f"agreed, record the outcome and date in the last column and inform Ghaf — we will resubmit under type "
+                 f"'Reconciliation'. 'Needs facility check' ({len(check)} lines, AED {sum(x['denied'] for x in check):,.2f}) "
+                 f"is reconcilable only with the evidence named in 'Why'. Not included: {len(excluded)} lines, AED "
+                 f"{sum(x['denied'] for x in excluded):,.2f} proposed for write-off or collection from the member (see the "
+                 f"Recoverability workbook). DHA SN 03/2019: reconciliation needs agreement with the payer (3.10.1), no "
+                 f"21-day limit (3.10.4), claims valid 24 months from submission (3.10.5).")
+    elif audience == "recoverability":
+        cols = [("Route", "recon_route"), ("Recoverability", "recon_recoverability"), ("Recommended Action", "recon_outcome"),
+                ("Why", "recon_why"), ("Claim ID", "claim_id"), ("Activity ID", "activity_id"),
+                ("Treatment Date", "treatment_date"), ("RA Date", "ra_date"), ("Receiver", "receiver"), ("Payer", "payer"),
+                ("Clinician", "clinician"), ("Activity Code", "activity_code"), ("Denial Code", "denial_code"),
+                ("Denial Reason", "denial_reason"), ("Denied (AED)", "denied"), ("Category", "category"),
+                ("Suggested Remark to Payer", "recon_remark"), ("Status", "status"), ("Facility Reply", "facility_reply")]
+        recon_all = [x for x in items if x["bucket"] == "reconciliation"]
+        order = {"Recover from payer": 0, "Needs facility check": 1, "Recover from member": 2, "Write-off": 3}
+        rows_all = sorted(recon_all, key=lambda x: (order.get(x.get("recon_route"), 4), x["receiver"] or "", x["claim_id"]))
+        sheets = [("Data", rows_all, lambda x: ROUTE_FILL.get(x.get("recon_route")))]
+        for rt in order:
+            rs = [x for x in rows_all if x.get("recon_route") == rt]
+            if rs:
+                sheets.append((rt[:31], rs, lambda x: None))
+        team_from = len(cols) - 2
+        intro = (f"{facility_name} — recoverability of reconciliation-stage denials (denied again after resubmission): "
+                 f"each line routed to recover from the payer, recover from the member, write-off, or a facility check. "
+                 f"Write-off is a proposal until the facility confirms it (status 'Write-off confirmed (facility)').")
     elif audience == "facility":
         cols = [("Priority", "priority"), ("Days Left", "days_left"), ("Reply By", "reply_by"),
                 ("Claim ID", "claim_id"), ("Activity ID", "activity_id"), ("Denied / Claimed Activities", "denied_of"),
@@ -989,6 +1077,11 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
         agg = s[k] if k else {"count": len(sheets[0][1]), "denied": round(sum(x["denied"] for x in sheets[0][1]), 2)}
         sm.cell(5 + i, 1, lbl); sm.cell(5 + i, 2, agg["count"])
         sm.cell(5 + i, 3, agg["denied"]).number_format = "#,##0.00"
+    if audience == "recoverability":
+        from openpyxl.styles import PatternFill as _PF
+        for j in (1, 2, 3):
+            sm.cell(4, j).value = None; sm.cell(4, j).fill = _PF()
+        rr = _recoverability_summary(sm, 4, recon_all, WB, TEAL, Font)
     if audience == "reconciliation":
         rr = 5
         for rcv, rs in sorted(by_rcv.items(), key=lambda kv: -sum(x["denied"] for x in kv[1])):
@@ -997,14 +1090,15 @@ def to_workbook(facility_name: str, data: dict, audience: str = "ghaf"):
         sm.cell(rr, 1, "Total").font = Font(bold=True); sm.cell(rr, 2, len(recon)).font = Font(bold=True)
         c = sm.cell(rr, 3, round(sum(x["denied"] for x in recon), 2)); c.font = Font(bold=True); c.number_format = "#,##0.00"
         sm.cell(4, 1).value = "Receiver"
-        rr = _category_block(sm, rr + 2, recon, "By category — all receivers", WB, TEAL, Font)
+        rr = _category_block(sm, rr + 2, recon, "By category — all receivers", WB, TEAL, Font, full=False)
     for col, w in zip("ABC", [48, 12, 16]): sm.column_dimensions[col].width = w
 
     for title, rows, fill_rule in sheets:
         ws = wb.create_sheet(title)
         head = 1
-        if audience == "reconciliation" and title != "All Reconciliation":
-            head = _category_block(ws, 1, rows, f"{title} — by category", WB, TEAL, Font) + 2
+        if audience == "reconciliation" and title != "All Reconciliation" or audience == "recoverability" and title != "Data":
+            head = _category_block(ws, 1, rows, f"{title} — by category", WB, TEAL, Font,
+                                   full=audience != "reconciliation") + 2
         if head > 1:
             for j, (h, _) in enumerate(cols, 1):
                 ws.cell(head, j, h)

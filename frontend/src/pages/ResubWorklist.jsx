@@ -135,7 +135,7 @@ export default function ResubWorklist() {
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(null);
   const [saving, setSaving] = useState(null);
-  const [filters, setFilters] = useState({ q: "", owner: "", priority: "", category: "" });
+  const [filters, setFilters] = useState({ q: "", owner: "", priority: "", category: "", route: "" });
   const [limit, setLimit] = useState(200);
   const [groupByClaim, setGroupByClaim] = useState(true);
   const [openClaims, setOpenClaims] = useState(new Set());
@@ -189,7 +189,7 @@ export default function ResubWorklist() {
         items: d.items.map(x => x.key === item.key ? {
           ...x, ...patch,
           owner: patch.owner_override || x.owner,
-          bucket: ["Resubmitted", "Not resubmitting (write-off)", "Collect from patient"].includes(patch.status) ? "closed_team" : x.bucket,
+          bucket: ["Resubmitted", "Not resubmitting (write-off)", "Collect from patient", "Not agreed with payer (write-off)", "Write-off confirmed (facility)"].includes(patch.status) ? "closed_team" : x.bucket,
           updated_by: user?.email,
         } : x),
       }));
@@ -227,6 +227,18 @@ export default function ResubWorklist() {
     }
   }
 
+  async function exportLicenceLate() {
+    try {
+      const r = await apiClient.get("/resub/export-licence-late", { params: { facility_id: facilityId }, responseType: "blob", timeout: 300000 });
+      const url = URL.createObjectURL(r.data);
+      const a = document.createElement("a"); a.href = url;
+      a.download = `Licence_Late_Resubmission_${facilityId}.xlsx`; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (e) {
+      setError("Export failed: " + (e.response?.data?.detail || e.message));
+    }
+  }
+
   const items = data?.items || [];
   const open = items.filter(x => x.bucket === "open");
   const lists = {
@@ -242,6 +254,7 @@ export default function ResubWorklist() {
     (!filters.owner || x.owner === filters.owner) &&
     (!filters.priority || x.priority === filters.priority) &&
     (!filters.category || x.category === filters.category) &&
+    (!filters.route || tab !== "reconciliation" || x.recon_route === filters.route) &&
     (!filters.q || `${x.claim_id} ${x.denial_code} ${x.receiver} ${x.payer} ${x.authorization_id} ${x.clinician} ${x.member_id}`.toLowerCase().includes(filters.q.toLowerCase()))
   );
 
@@ -319,6 +332,13 @@ export default function ResubWorklist() {
         <button onClick={() => exportExcel("reconciliation")}
           className="gh-btn-secondary gh-btn-sm">
           Excel — Reconciliation
+        </button>
+        <button onClick={() => exportExcel("recoverability")}
+          className="gh-btn-secondary gh-btn-sm">
+          Excel — Recoverability
+        </button>
+        <button onClick={exportLicenceLate} className="gh-btn-secondary gh-btn-sm">
+          Excel — Licence late resubmission
         </button>
         <button onClick={() => exportExcel("facility")}
           className="gh-btn-secondary gh-btn-sm">
@@ -404,6 +424,21 @@ export default function ResubWorklist() {
             <ReconSummary rows={lists.reconciliation}
               onPick={(code, rec) => setFilters(f => ({ ...f, q: `${code}` }))} />
           )}
+          {tab === "reconciliation" && (
+            <div className="flex flex-wrap items-center gap-1 text-xs">
+              <span className="mr-1 text-slate-500">Recovery route:</span>
+              {["", "Recover from payer", "Needs facility check", "Recover from member", "Write-off"].map(rt => {
+                const rs = rt ? lists.reconciliation.filter(x => x.recon_route === rt) : lists.reconciliation;
+                const amt = rs.reduce((a, x) => a + (x.denied || 0), 0);
+                return (
+                  <button key={rt || "all"} onClick={() => setFilters(f => ({ ...f, route: rt }))}
+                    className={`gh-chip ${(filters.route || "") === rt ? "gh-chip-brand" : "gh-chip-neutral"}`}>
+                    {rt || "All"} · {rs.length} · AED {amt.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {/* Filters */}
           <div className="flex flex-wrap gap-2">
             <input placeholder="Search claim, code, receiver, payer, auth ID, clinician, member…" value={filters.q}
@@ -488,7 +523,9 @@ function Row({ x, expanded, onToggle, onSave, saving, statuses, facilityView, ne
   const [assigned, setAssigned] = useState(x.assigned_to || "");
   const [reply, setReply] = useState(x.facility_reply || "");
   const facilityStatuses = x.route === "Reconciliation"
-    ? ["Facility discussing with payer", "Agreed — resubmit as Reconciliation", "Not agreed with payer (write-off)"]
+    ? (x.status === "Write-off proposed"
+        ? ["Write-off confirmed (facility)", "Facility discussing with payer"]
+        : ["Facility discussing with payer", "Agreed — resubmit as Reconciliation", "Not agreed with payer (write-off)"])
     : ["Facility replied", "Collect from patient"];
 
   return (
@@ -539,7 +576,9 @@ function Row({ x, expanded, onToggle, onSave, saving, statuses, facilityView, ne
           <select value={x.status} disabled={saving || x.bucket === "closed_resubmitted"}
             onChange={e => onSave({ status: e.target.value })}
             className="gh-input px-1.5 py-1 text-xs">
-            {(facilityView ? [x.status, ...facilityStatuses.filter(s => s !== x.status)] : statuses).map(s => <option key={s}>{s}</option>)}
+            {(facilityView ? [x.status, ...facilityStatuses.filter(s => s !== x.status)]
+              : x.route === "Reconciliation" ? statuses.filter(s => s !== "Not resubmitting (write-off)" && (s !== "Write-off confirmed (facility)" || x.status === s)) : statuses
+            ).map(s => <option key={s}>{s}</option>)}
           </select>
           {x.updated_by && <div className="mt-0.5 text-[10px] text-slate-600">{x.updated_by}</div>}
         </td>
@@ -581,9 +620,14 @@ function Row({ x, expanded, onToggle, onSave, saving, statuses, facilityView, ne
                 {x.recon_recoverability && (
                   <div className={`rounded-lg p-3 ${x.recon_recoverability === "Low" ? "bg-red-50 text-red-900" : x.recon_recoverability === "High" ? "bg-emerald-50 text-emerald-900" : "bg-amber-50 text-amber-900"}`}>
                     <div className="text-xs font-semibold uppercase tracking-wide">
-                      Reconciliation review — {x.recon_recoverability === "Low" ? "less recoverable" : `${x.recon_recoverability.toLowerCase()} recoverability`} · {x.recon_outcome}
+                      {x.recon_route} · {x.recon_recoverability === "Low" ? "less recoverable" : `${x.recon_recoverability.toLowerCase()} recoverability`} · {x.recon_outcome}
                     </div>
                     <div className="mt-1 text-sm">{x.recon_why}</div>
+                    {x.recon_route === "Write-off" && (
+                      <div className="mt-1 text-xs font-semibold">
+                        Write-off needs the facility's sign-off: set status "Write-off proposed"; the facility confirms it.
+                      </div>
+                    )}
                     {x.category_original && (
                       <div className="mt-1 text-xs">Category corrected: {x.category_original} → <b>{x.category}</b> ({x.category_note})</div>
                     )}
