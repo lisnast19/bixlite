@@ -18,7 +18,7 @@ const monthLabel = (m) => new Date(`${m}-01`).toLocaleDateString("en-GB", { mont
 
 // cycle colours (shared design brief)
 const C = { paid: "#006884", denied: "#b3412e", awaiting: "#e9c98a", pending: "#8a5d0b", ink: "#0b2c3c", overdue: "#e7a99c" };
-const SERIES = [{ key: "Paid", color: C.paid }, { key: "Denied", color: C.denied }, { key: "Awaiting RA", color: C.awaiting }];
+const SERIES = [{ key: "Paid", color: C.paid }, { key: "Denied", color: C.denied }, { key: "In progress", color: C.overdue }, { key: "Awaiting RA", color: C.awaiting }];
 const SHADOW = "shadow-[0_8px_30px_rgba(11,34,51,0.08)]";
 
 function presets() {
@@ -105,7 +105,7 @@ function Legend({ items }) {
 
 // One strip showing where the submitted amount is in the cycle
 function CycleStrip({ t }) {
-  const parts = [["Paid", t.paid, C.paid], ["Denied", t.denied, C.denied], ["Awaiting RA", t.awaiting, C.awaiting]];
+  const parts = [["Paid", t.paid, C.paid], ["Denied", t.denied, C.denied], ["In progress", t.in_progress || 0, C.overdue], ["Awaiting RA", t.awaiting, C.awaiting]];
   return (
     <div className={`rounded-2xl bg-white p-5 sm:p-6 ${SHADOW}`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -213,7 +213,7 @@ export default function Dashboard() {
   const t = data?.total;
   const months = data?.months || [];
   const chart = months.map((m) => ({
-    month: monthLabel(m.month), Paid: m.paid, Denied: m.denied, "Awaiting RA": m.awaiting,
+    month: monthLabel(m.month), Paid: m.paid, Denied: m.denied, "In progress": m.in_progress || 0, "Awaiting RA": m.awaiting,
   }));
   const remitted = t ? t.full_n + t.part_n + t.den_n : 0;
   const sp = (k) => months.map((m) => Number(m[k] || 0));
@@ -231,7 +231,7 @@ export default function Dashboard() {
             <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-ghaf-200">Overview</p>
             <h1 className="mt-1 font-display text-3xl font-extrabold tracking-[-0.03em] sm:text-4xl">Claim cycle</h1>
             <p className="mt-2 text-sm text-white/70">
-              Claims by encounter date and where each one is now: paid, denied or still awaiting the RA.
+              Claims by encounter date and where each one is now: paid, denied, in progress (resubmission awaiting its RA or inside the 21-day window) or still awaiting the RA.
             </p>
           </div>
           {data?.as_of && <p className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/80">Figures as of {data.as_of}</p>}
@@ -267,7 +267,7 @@ export default function Dashboard() {
         {t ? (<>
           <KpiTile label="Submitted (net)" amount={t.net} count={t.n} color={C.ink} spark={sp("net")} />
           <KpiTile label="Paid" amount={t.paid} share={pct(t.paid, t.net) + " of submitted"} color={C.paid} spark={sp("paid")} />
-          <KpiTile label="Denied" amount={t.denied} share={pct(t.denied, t.paid + t.denied) + " of remitted"} color={C.denied} spark={sp("denied")} />
+          <KpiTile label="Denied" amount={t.denied} share={pct(t.denied, t.net - t.awaiting) + " of remitted · AED " + Math.round(t.in_progress || 0).toLocaleString() + " in progress"} color={C.denied} spark={sp("denied")} />
           <KpiTile label="Awaiting RA" amount={t.awaiting} count={t.await_n} share={pct(t.awaiting, t.net) + " of submitted"} color={C.pending} spark={sp("awaiting")} />
         </>) : [0, 1, 2, 3].map((i) => (
           <div key={i} className={`h-[178px] animate-pulse rounded-2xl bg-white ${SHADOW}`} />

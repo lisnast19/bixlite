@@ -3,9 +3,10 @@ dashboard.py — Claim cycle status for the Dashboard.
 
   GET /api/dashboard/cycle?facility_id=&date_from=&date_to=   claims by encounter date, where each one is in the cycle
 
-One row per claim (latest submission). Paid = all RAs for the claim (identical RA loads counted once), capped at the
-claim net; Denied = net not paid once an RA exists; Awaiting RA = net of claims with no RA yet. So net = paid +
-denied + awaiting. Results are cached for an hour per (facility, dates) — the data only changes with the nightly fetch.
+One row per claim (latest submission; amount = the ORIGINAL submission's net, Claim Cycle V2). Paid = all RAs for the claim, capped at the
+claim net. Denied = Final Rejection (no resubmission, 21-day window closed) + Resub Rejected (resubmission denied
+again); In progress = resubmission/reconciliation awaiting its RA or a denial inside the 21-day window; Awaiting RA =
+net of claims with no RA yet — the half-yearly report's definitions. Results are cached for an hour per (facility, dates) — the data only changes with the nightly fetch.
 """
 from __future__ import annotations
 
@@ -36,29 +37,52 @@ WITH c AS (
   WHERE encounter_start >= :d0 AND encounter_start < :d1 AND (CAST(:f AS int) IS NULL OR facility_id = :f)
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
   ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-ra AS (
-  SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-         r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid
-  FROM remittances r JOIN c USING (facility_id, claim_id)),
-p AS (SELECT facility_id, claim_id, sum(paid) paid FROM ra GROUP BY 1, 2),
-x AS (
-  SELECT to_char(c.encounter_start, 'YYYY-MM') m, c.net, c.resub, p.claim_id IS NOT NULL remitted,
-         least(greatest(coalesce(p.paid, 0), 0), c.net) paid,
-         CASE WHEN p.claim_id IS NULL THEN current_date - c.submission_date::date END age, c.sn_days
-  FROM c LEFT JOIN p USING (facility_id, claim_id))
+o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
+  SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
+  FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
+  ORDER BY o.facility_id, o.claim_id, o.id),
+rv AS (   -- latest resubmission and latest reconciliation net (Claim Cycle V2)
+  SELECT x.facility_id, x.claim_id,
+         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key NOT IN ('', 'reconciliation')))[1] resub_net,
+         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
+  FROM claims x JOIN c USING (facility_id, claim_id) WHERE coalesce(x.resubmission_key, '') <> '' GROUP BY 1, 2),
+p AS (   -- every RA row counts (the same RA file id is reused across a claim's RAs)
+  SELECT r.facility_id, r.claim_id, count(*) ra_n, sum(coalesce(r.paid_amount, 0)) paid,
+         (array_agg(coalesce(r.net_amount, 0) ORDER BY r.id DESC))[1] lnet,
+         (array_agg(r.remittance_date::date ORDER BY r.id DESC))[1] last_ra
+  FROM remittances r JOIN c USING (facility_id, claim_id) GROUP BY 1, 2),
+cn AS (   -- Claim Cycle V2: original net; 0 -> latest RA net; floored at total paid
+  SELECT c.*, p.claim_id IS NOT NULL remitted, coalesce(p.ra_n, 0) ra_n, p.last_ra, coalesce(p.paid, 0) tpaid,
+         coalesce(rv.resub_net, 0) resub_net, coalesce(rv.recons_net, 0) recons_net,
+         CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
+              ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0) ELSE coalesce(o.onet, c.net) END,
+                            coalesce(p.paid, 0)) END cnet
+  FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)
+  LEFT JOIN rv USING (facility_id, claim_id)),
+dn AS (SELECT cn.*, CASE WHEN remitted THEN greatest(cnet - tpaid, 0) ELSE 0 END denial FROM cn),
+x AS (   -- outcome per claim, same rules as the half-yearly report / Claim Cycle V2
+  SELECT to_char(encounter_start, 'YYYY-MM') m, cnet net, resub, remitted, least(greatest(tpaid, 0), cnet) paid,
+         CASE WHEN resub_net = 0 AND denial > 0 AND NOT (last_ra > current_date - 21) THEN denial ELSE 0 END
+           + CASE WHEN resub_net > 0 AND ra_n >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END denied,
+         CASE WHEN NOT remitted THEN 0
+              WHEN recons_net > 0 THEN greatest(least(recons_net, denial), 0)
+              WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, denial), 0)
+              WHEN resub_net = 0 AND denial > 0 AND last_ra > current_date - 21 THEN denial ELSE 0 END in_progress,
+         CASE WHEN NOT remitted THEN current_date - submission_date::date END age, sn_days
+  FROM dn)
 SELECT m, count(*) n, sum(net) net, count(*) FILTER (WHERE resub) resub,
        count(*) FILTER (WHERE remitted AND paid >= net - 0.5) full_n,
        count(*) FILTER (WHERE remitted AND paid > 0.5 AND paid < net - 0.5) part_n,
        count(*) FILTER (WHERE remitted AND paid <= 0.5 AND net > 0.5) den_n,
        count(*) FILTER (WHERE NOT remitted) await_n,
        count(*) FILTER (WHERE NOT remitted AND age > sn_days) overdue_n,
-       sum(paid) paid, sum(net - paid) FILTER (WHERE remitted) denied,
+       sum(paid) paid, sum(denied) FILTER (WHERE remitted) denied, sum(in_progress) in_progress,
        sum(net) FILTER (WHERE NOT remitted) awaiting, sum(net) FILTER (WHERE NOT remitted AND age > sn_days) overdue
 FROM x GROUP BY 1 ORDER BY 1
 """
 
 COUNTS = ("n", "resub", "full_n", "part_n", "den_n", "await_n", "overdue_n")
-AMOUNTS = ("net", "paid", "denied", "awaiting", "overdue")
+AMOUNTS = ("net", "paid", "denied", "in_progress", "awaiting", "overdue")
 
 
 @router.get("/cycle")

@@ -308,8 +308,8 @@ def analytics_filter_options(
 
 # ---------------------------------------------------------------------------
 # Claim-cycle money (same definition as the Dashboard's claim cycle, dashboard._SQL):
-# one row per claim = its latest submission; paid = all RA payments for the claim with identical RA loads counted
-# once, capped at the claim net; denied = net - paid only once the claim has an RA (otherwise it is awaiting).
+# one row per claim = its latest submission, amount = the ORIGINAL submission's net (Claim Cycle V2); paid = all RA payments for the claim, capped at the claim net;
+# denied = Final Rejection + Resub Rejected, in_progress = awaiting a resubmission RA / inside the 21-day window.
 # Grouped paid/denied therefore add up to the Dashboard's Paid / Denied cards for the same filters.
 # ---------------------------------------------------------------------------
 _CYCLE_CACHE: dict = {}
@@ -340,22 +340,47 @@ WITH c AS (
          payer_name, receiver_name, clinician_name, department
   FROM claims WHERE {where}
   ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
+o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
+  SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
+  FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
+  ORDER BY o.facility_id, o.claim_id, o.id),
 ra AS (
-  SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-         r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
-         nullif(r.denial_code, '') dcode, r.denial_description ddesc
-  FROM remittances r JOIN c USING (facility_id, claim_id)
-  ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id DESC),
+  SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
+         nullif(r.denial_code, '') dcode, r.denial_description ddesc, coalesce(r.net_amount, 0) rnet
+  FROM remittances r JOIN c USING (facility_id, claim_id)),   -- every RA row (RA file ids are reused across RAs)
+rv AS (
+  SELECT x.facility_id, x.claim_id,
+         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key NOT IN ('', 'reconciliation')))[1] resub_net,
+         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
+  FROM claims x JOIN c USING (facility_id, claim_id) WHERE coalesce(x.resubmission_key, '') <> '' GROUP BY 1, 2),
 p AS (
-  SELECT facility_id, claim_id, sum(paid) paid,
+  SELECT facility_id, claim_id, sum(paid) paid, (array_agg(rnet ORDER BY id DESC))[1] lnet, count(*) ra_n,
+         (array_agg(remittance_date::date ORDER BY id DESC))[1] last_ra,
          (array_agg(dcode ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] dcode,
          (array_agg(ddesc ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] ddesc
   FROM ra GROUP BY 1, 2),
-cc AS (
+c2 AS (   -- Claim Cycle V2: original net; 0 -> latest RA net; floored at total paid
+  SELECT c.id, c.facility_id, c.claim_id, c.sub_m, c.enc_m, c.payer_name, c.receiver_name, c.clinician_name, c.department,
+         CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
+              ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0) ELSE coalesce(o.onet, c.net) END,
+                            coalesce(p.paid, 0)) END net
+  FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)),
+d2 AS (
   SELECT c.*, p.claim_id IS NOT NULL remitted, least(greatest(coalesce(p.paid, 0), 0), c.net) paid,
-         CASE WHEN p.claim_id IS NOT NULL THEN c.net - least(greatest(coalesce(p.paid, 0), 0), c.net) ELSE 0 END denied,
+         CASE WHEN p.claim_id IS NOT NULL THEN greatest(c.net - coalesce(p.paid, 0), 0) ELSE 0 END denial,
+         coalesce(p.ra_n, 0) ra_n, p.last_ra, coalesce(rv.resub_net, 0) resub_net, coalesce(rv.recons_net, 0) recons_net,
          p.dcode, p.ddesc
-  FROM c LEFT JOIN p USING (facility_id, claim_id))
+  FROM c2 c LEFT JOIN p USING (facility_id, claim_id) LEFT JOIN rv USING (facility_id, claim_id)),
+cc AS (   -- Denied / In progress exactly as the half-yearly report (Final Rejection + Resub Rejected)
+  SELECT id, facility_id, claim_id, net, sub_m, enc_m, payer_name, receiver_name, clinician_name, department,
+         remitted, paid, dcode, ddesc,
+         CASE WHEN resub_net = 0 AND denial > 0 AND NOT (last_ra > current_date - 21) THEN denial ELSE 0 END
+           + CASE WHEN resub_net > 0 AND ra_n >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END denied,
+         CASE WHEN NOT remitted THEN 0
+              WHEN recons_net > 0 THEN greatest(least(recons_net, denial), 0)
+              WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, denial), 0)
+              WHEN resub_net = 0 AND denial > 0 AND last_ra > current_date - 21 THEN denial ELSE 0 END in_progress
+  FROM d2)
 """
 
 _CLAIMS_SQL = _CYCLE_CTE + "SELECT * FROM cc"

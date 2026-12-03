@@ -755,7 +755,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                               insight=insight_for(kind, fid, clin, d, agg[(fid, clin)]["pay"], agg[(fid, clin)]))
 
     # ---- 1g. Final denial rate above 10% (the Dashboard's measure) ----------------------------------
-    # per claim (latest submission): denied = net not paid after ALL RAs, resubmission recoveries included,
+    # per claim (latest submission, amount = ORIGINAL submission net, Claim Cycle V2): denied = net not paid after ALL RAs, resubmission recoveries included,
     # / net of remitted claims, by encounter month. Judged per facility on its latest SETTLED encounter month:
     # >= 95% of claims remitted and <= 20% of the unpaid amount still in progress (a resubmission awaiting its
     # RA, or no resubmission yet but still inside the 21-day window, SN 3.8.1). ~11-17% stays "awaiting a
@@ -767,23 +767,43 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                  upper(coalesce(nullif(receiver_id, ''), payer_id)) rec
           FROM claims WHERE encounter_start >= :d0 AND encounter_start < :d1 AND facility_id = ANY(:ids)
           ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-        ra AS (
-          SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                 r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date::date d
+        o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
+          SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
+          FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
+          ORDER BY o.facility_id, o.claim_id, o.id),
+        ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
+          SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date::date d,
+                 coalesce(r.net_amount, 0) rnet
           FROM remittances r JOIN c USING (facility_id, claim_id)),
-        p AS (SELECT facility_id, claim_id, sum(paid) paid, min(d) first_ra, max(d) last_ra FROM ra GROUP BY 1, 2),
-        rs AS (SELECT x.facility_id, x.claim_id, max(x.submission_date::date) last_resub
+        p AS (SELECT facility_id, claim_id, sum(paid) paid, min(d) first_ra, max(d) last_ra,
+                     (array_agg(rnet ORDER BY id DESC))[1] lnet FROM ra GROUP BY 1, 2),
+        rs AS (SELECT x.facility_id, x.claim_id, max(x.submission_date::date) last_resub,
+                      (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key <> 'reconciliation'))[1] resub_net,
+                      (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
                FROM claims x JOIN c USING (facility_id, claim_id) WHERE x.resubmission_key <> '' GROUP BY 1, 2),
-        x AS (SELECT c.*, p.first_ra, p.last_ra, rs.last_resub,
-                     c.net - least(greatest(coalesce(p.paid, 0), 0), c.net) unpaid
-              FROM c LEFT JOIN p USING (facility_id, claim_id) LEFT JOIN rs USING (facility_id, claim_id))
+        rc AS (SELECT ra.facility_id, ra.claim_id, count(*) ra_n FROM ra GROUP BY 1, 2),
+        c2 AS (SELECT c.facility_id, c.claim_id, c.encounter_start, c.rec,
+                      CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
+                           ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0)
+                                              ELSE coalesce(o.onet, c.net) END, coalesce(p.paid, 0)) END net
+               FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)),
+        x0 AS (SELECT c.*, p.first_ra, p.last_ra, rs.last_resub, coalesce(rc.ra_n, 0) ra_n,
+                      coalesce(rs.resub_net, 0) resub_net, coalesce(rs.recons_net, 0) recons_net,
+                      greatest(c.net - coalesce(p.paid, 0), 0) unpaid
+               FROM c2 c LEFT JOIN p USING (facility_id, claim_id) LEFT JOIN rs USING (facility_id, claim_id)
+               LEFT JOIN rc USING (facility_id, claim_id)),
+        x AS (SELECT x0.*,   -- denied exactly as the half-yearly report: Final Rejection + Resub Rejected
+                     CASE WHEN resub_net = 0 AND unpaid > 0 AND NOT (last_ra > current_date - 21) THEN unpaid ELSE 0 END
+                       + CASE WHEN resub_net > 0 AND ra_n >= 2 AND unpaid > 0 THEN least(resub_net, unpaid) ELSE 0 END fden
+              FROM x0)
         SELECT facility_id, to_char(encounter_start, 'YYYY-MM') m, rec, count(*) n, count(first_ra) rn,
                coalesce(sum(net) FILTER (WHERE first_ra IS NOT NULL), 0) rnet,
-               coalesce(sum(unpaid) FILTER (WHERE first_ra IS NOT NULL), 0) den,
-               count(*) FILTER (WHERE first_ra IS NOT NULL AND unpaid > 0.5) dn,
-               coalesce(sum(unpaid) FILTER (WHERE first_ra IS NOT NULL AND (
-                   (last_resub IS NOT NULL AND (last_ra IS NULL OR last_ra < last_resub))
-                   OR (last_resub IS NULL AND current_date - first_ra <= 21))), 0) pend
+               coalesce(sum(fden) FILTER (WHERE first_ra IS NOT NULL), 0) den,
+               count(*) FILTER (WHERE first_ra IS NOT NULL AND fden > 0.5) dn,
+               coalesce(sum(CASE WHEN first_ra IS NULL THEN 0   -- in progress, as the report's Outstanding (with an RA)
+                    WHEN recons_net > 0 THEN greatest(least(recons_net, unpaid), 0)
+                    WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, unpaid), 0)
+                    WHEN resub_net = 0 AND unpaid > 0 AND last_ra > current_date - 21 THEN unpaid ELSE 0 END), 0) pend
         FROM x GROUP BY 1, 2, 3
     """), {"d0": d0g, "d1": d1g, "ids": ids}).all()
     from collections import defaultdict as _dd4
@@ -793,7 +813,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
         x["n"] += r.n; x["rn"] += r.rn; x["rnet"] += float(r.rnet); x["den"] += float(r.den); x["dn"] += r.dn
         x["pend"] += float(r.pend); x["pay"][r.rec] += float(r.den)
     rate_of = lambda x: 100 * x["den"] / x["rnet"] if x and x["rnet"] else None
-    settled = lambda x: x and x["n"] and x["rn"] / x["n"] >= 0.95 and (x["den"] <= 0 or x["pend"] / x["den"] <= 0.20)
+    settled = lambda x: x and x["n"] and x["rn"] / x["n"] >= 0.95 and (x["den"] + x["pend"] <= 0 or x["pend"] / (x["den"] + x["pend"]) <= 0.20)
     all_m = []
     mm = d0g
     while mm < d1g:
@@ -835,7 +855,7 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
             continue
         trend = [(m, rate_of(fm.get((fid, m)))) for m in sm[-3:]]
         eo = early.get(fid); xo = fm.get((fid, eo)) if eo else None; open_rate = rate_of(xo)
-        open_pend = round(100 * xo["pend"] / xo["den"]) if xo and xo["den"] else None
+        open_pend = round(100 * xo["pend"] / (xo["den"] + xo["pend"])) if xo and xo["den"] + xo["pend"] else None
         cd = dc[(fid, ks)]; codes = sorted(cd.items(), key=lambda kv: -kv[1])[:2]; ctot = sum(cd.values()) or 1
         tp = max(x["pay"], key=x["pay"].get) if x["pay"] else None
         tp_share = x["pay"][tp] / x["den"] if tp and x["den"] else 0
@@ -849,8 +869,8 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
         tr = " · ".join(f"{mlab(m)[:3]} {v:.1f}%" for m, v in trend if v is not None)
         add(fid, "denial_rate_10", "high" if rate > 15 else "medium",
             f"Denial rate {rate:.1f}% for {ml} encounters (settled) — above the 10% limit",
-            f"AED {x['den']:,.0f} unpaid of AED {x['rnet']:,.0f} remitted, after resubmissions ({x['dn']:,} claims; "
-            f"{round(100 * x['rn'] / x['n'])}% of claims remitted, {round(100 * x['pend'] / x['den']) if x['den'] else 0}% "
+            f"AED {x['den']:,.0f} denied of AED {x['rnet']:,.0f} remitted, after resubmissions ({x['dn']:,} claims; "
+            f"{round(100 * x['rn'] / x['n'])}% of claims remitted, {round(100 * x['pend'] / (x['den'] + x['pend'])) if x['den'] + x['pend'] else 0}% "
             f"of the unpaid amount still in progress). Settled months: {tr}."
             + (f" Early warning: {mlab(eo)[:3]} so far {open_rate:.1f}% ({open_pend}% still in progress)."
                if open_rate is not None else ""),
