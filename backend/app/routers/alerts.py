@@ -761,43 +761,23 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     # RA, or no resubmission yet but still inside the 21-day window, SN 3.8.1). ~11-17% stays "awaiting a
     # resubmission RA" even 6+ months on (payer never answers), so 0% is never reached.
     d0g, d1g = _month_start(today, 11), _month_start(today, 1)
-    db.execute(text("SET LOCAL work_mem = '64MB'"))   # claim-cycle sorts; transaction-scoped
+    from ..services import claim_cycle
+    claim_cycle.ensure(db)
     fr = db.execute(text("""
-        WITH s1 AS (   -- original submission's treatment date decides the month (Claim Cycle V2)
-          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, encounter_start enc0 FROM claims
-          WHERE resubmission_key = '' AND encounter_start >= :d0 AND encounter_start < :d1
-            AND facility_id = ANY(:ids)
-          ORDER BY facility_id, claim_id, id),
-        c AS (
-          SELECT DISTINCT ON (x.facility_id, x.claim_id) x.facility_id, x.claim_id, s1.enc0 encounter_start,
-                 coalesce(x.net_amount, 0) net, upper(coalesce(nullif(x.receiver_id, ''), x.payer_id)) rec
-          FROM claims x JOIN s1 USING (facility_id, claim_id)
-          ORDER BY x.facility_id, x.claim_id, x.submission_date DESC NULLS LAST, x.id DESC),
-        o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
-          SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
-          FROM claims o JOIN c USING (facility_id, claim_id) WHERE o.resubmission_key = ''
-          ORDER BY o.facility_id, o.claim_id, o.id),
-        ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
-          SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date::date d,
-                 coalesce(r.net_amount, 0) rnet
-          FROM remittances r JOIN c USING (facility_id, claim_id)),
-        p AS (SELECT facility_id, claim_id, sum(paid) paid, min(d) first_ra, max(d) last_ra,
-                     (array_agg(rnet ORDER BY id DESC))[1] lnet FROM ra GROUP BY 1, 2),
-        rs AS (SELECT x.facility_id, x.claim_id, max(x.submission_date::date) last_resub,
-                      (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key <> 'reconciliation'))[1] resub_net,
-                      (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
-               FROM claims x JOIN c USING (facility_id, claim_id) WHERE x.resubmission_key <> '' GROUP BY 1, 2),
-        rc AS (SELECT ra.facility_id, ra.claim_id, count(*) ra_n FROM ra GROUP BY 1, 2),
-        c2 AS (SELECT c.facility_id, c.claim_id, c.encounter_start, c.rec,
-                      CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
-                           ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0)
-                                              ELSE coalesce(o.onet, c.net) END, coalesce(p.paid, 0)) END net
-               FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)),
-        x0 AS (SELECT c.*, p.first_ra, p.last_ra, rs.last_resub, coalesce(rc.ra_n, 0) ra_n,
-                      coalesce(rs.resub_net, 0) resub_net, coalesce(rs.recons_net, 0) recons_net,
-                      greatest(c.net - coalesce(p.paid, 0), 0) unpaid
-               FROM c2 c LEFT JOIN p USING (facility_id, claim_id) LEFT JOIN rs USING (facility_id, claim_id)
-               LEFT JOIN rc USING (facility_id, claim_id)),
+        WITH k AS (   -- precomputed per-claim ingredients (services/claim_cycle.py); month = ORIGINAL treatment date
+          SELECT * FROM claim_cycle WHERE enc0 >= :d0 AND enc0 < :d1 AND facility_id = ANY(:ids)),
+        c2 AS (SELECT k.facility_id, k.claim_id, k.enc0 encounter_start,
+                      upper(coalesce(nullif(cl.receiver_id, ''), cl.payer_id)) rec, k.paid, k.ra_n, k.last_ra,
+                      k.resub_net, k.recons_net,
+                      CASE WHEN k.ra_n IS NULL THEN coalesce(k.onet, cl.net_amount, 0)
+                           ELSE greatest(CASE WHEN coalesce(k.onet, cl.net_amount, 0) = 0 THEN coalesce(k.lnet, 0)
+                                              ELSE coalesce(k.onet, cl.net_amount, 0) END, coalesce(k.paid, 0)) END net
+               FROM k JOIN claims cl ON cl.id = k.lid),
+        x0 AS (SELECT facility_id, claim_id, encounter_start, rec, net, last_ra,
+                      CASE WHEN ra_n IS NOT NULL THEN last_ra END first_ra, coalesce(ra_n, 0) ra_n,
+                      coalesce(resub_net, 0) resub_net, coalesce(recons_net, 0) recons_net,
+                      greatest(net - coalesce(paid, 0), 0) unpaid
+               FROM c2),
         x AS (SELECT x0.*,   -- denied exactly as the half-yearly report: Final Rejection + Resub Rejected
                      CASE WHEN resub_net = 0 AND unpaid > 0 AND NOT (last_ra > current_date - 21) THEN unpaid ELSE 0 END
                        + CASE WHEN resub_net > 0 AND ra_n >= 2 AND unpaid > 0 THEN least(resub_net, unpaid) ELSE 0 END fden
