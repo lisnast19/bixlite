@@ -29,31 +29,17 @@ TTL = 3600
 _cache: dict = {}
 
 _SQL = """
-WITH k AS (   -- precomputed per-claim ingredients (services/claim_cycle.py); month = ORIGINAL treatment date
-  SELECT * FROM claim_cycle
+WITH o AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); month = ORIGINAL treatment date
+  SELECT * FROM claim_outcome(current_date)
   WHERE enc0 >= :d0 AND enc0 < :d1 AND (CAST(:f AS int) IS NULL OR facility_id = :f)
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
-dn AS (
-  SELECT k.enc0 encounter_start, cl.submission_date, k.ra_n IS NOT NULL remitted, coalesce(k.ra_n, 0) ra_n, k.last_ra,
-         coalesce(k.paid, 0) tpaid, coalesce(k.resub_net, 0) resub_net, coalesce(k.recons_net, 0) recons_net,
+x AS (
+  SELECT to_char(o.enc0, 'YYYY-MM') m, o.net, o.remitted, least(greatest(o.paid, 0), o.net) paid, o.denied, o.in_progress,
          coalesce(cl.resubmission_count, 0) > 0 OR cl.resubmission_type IS NOT NULL resub,
+         CASE WHEN NOT o.remitted THEN current_date - cl.submission_date::date END age,
          -- SN 03/2019 3.9.4: emergency (encounter type with Emergency Room) RA due in 7 days, else 45 (3.9.1)
-         CASE WHEN coalesce((cl.encounter_type IN ('2', '4', '6') OR (cl.encounter_type ILIKE '%emergency%' AND cl.encounter_type NOT ILIKE '%no emergency%')), false) THEN 7 ELSE 45 END sn_days,
-         n.cnet, CASE WHEN k.ra_n IS NOT NULL THEN greatest(n.cnet - coalesce(k.paid, 0), 0) ELSE 0 END denial
-  FROM k JOIN claims cl ON cl.id = k.lid
-  CROSS JOIN LATERAL (SELECT CASE WHEN k.ra_n IS NULL THEN coalesce(k.onet, cl.net_amount, 0)   -- original net;
-       ELSE greatest(CASE WHEN coalesce(k.onet, cl.net_amount, 0) = 0 THEN coalesce(k.lnet, 0)      -- 0 -> latest RA net;
-                          ELSE coalesce(k.onet, cl.net_amount, 0) END, coalesce(k.paid, 0)) END cnet) n),   -- floor at paid
-x AS (   -- outcome per claim, same rules as the half-yearly report / Claim Cycle V2
-  SELECT to_char(encounter_start, 'YYYY-MM') m, cnet net, resub, remitted, least(greatest(tpaid, 0), cnet) paid,
-         CASE WHEN resub_net = 0 AND denial > 0 AND NOT (last_ra > current_date - 21) THEN denial ELSE 0 END
-           + CASE WHEN resub_net > 0 AND ra_n >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END denied,
-         CASE WHEN NOT remitted THEN 0
-              WHEN recons_net > 0 THEN greatest(least(recons_net, denial), 0)
-              WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, denial), 0)
-              WHEN resub_net = 0 AND denial > 0 AND last_ra > current_date - 21 THEN denial ELSE 0 END in_progress,
-         CASE WHEN NOT remitted THEN current_date - submission_date::date END age, sn_days
-  FROM dn)
+         CASE WHEN coalesce((cl.encounter_type IN ('2', '4', '6') OR (cl.encounter_type ILIKE '%emergency%' AND cl.encounter_type NOT ILIKE '%no emergency%')), false) THEN 7 ELSE 45 END sn_days
+  FROM o JOIN claims cl ON cl.id = o.lid)
 SELECT m, count(*) n, sum(net) net, count(*) FILTER (WHERE resub) resub,
        count(*) FILTER (WHERE remitted AND paid >= net - 0.5) full_n,
        count(*) FILTER (WHERE remitted AND paid > 0.5 AND paid < net - 0.5) part_n,

@@ -2,7 +2,7 @@
 # Copy the versioned report scripts to where the app runs them. Usage: deploy/sync_report_scripts.sh [--server]
 set -e
 SRC=${0:A:h}/../report-scripts
-FILES=(half_yearly_report_generator.py report_with_charts.py clinician_ledger.py receiver_workbooks.py chart_fix.py)
+FILES=(half_yearly_report_generator.py quarterly_report_generator.py report_with_charts.py clinician_ledger.py receiver_workbooks.py chart_fix.py)
 if [[ $1 == --server ]]; then
   tar czf /tmp/rs.tgz -C $SRC $FILES
   scp -q -i ~/.ssh/oracle_riayati /tmp/rs.tgz opc@129.151.152.41:/tmp/rs.tgz

@@ -8,6 +8,7 @@ This folder is the version-controlled source for the four the app depends on, pl
 - report_with_charts.py
 - clinician_ledger.py
 - receiver_workbooks.py
+- quarterly_report_generator.py
 
 Edit here, commit, then copy to the run folders: `deploy/sync_report_scripts.sh` (Mac) / `--server`.
 `backend/tests/test_denial_matches_report.py` checks the Dashboard against half_yearly_report_generator.py.

@@ -339,39 +339,18 @@ def _cycle_where(f: AnalyticsFilters):
 
 
 _CYCLE_CTE = """
-WITH ca AS (   -- precomputed per-claim ingredients (services/claim_cycle.py); dates = ORIGINAL treatment date
-  SELECT * FROM claim_cycle WHERE {fwhere} AND {dwhere}),
+WITH ca AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); dates = ORIGINAL treatment date
+  SELECT * FROM claim_outcome(current_date) WHERE {fwhere} AND {dwhere}),
 k AS (SELECT facility_id, claim_id FROM ca),
-c AS (   -- latest submission's details
-  SELECT cl.id, ca.facility_id, ca.claim_id, coalesce(cl.net_amount, 0) net, ca.onet, ca.resub_net, ca.recons_net,
-         to_char(cl.submission_date, 'YYYY-MM') sub_m, to_char(ca.enc0, 'YYYY-MM') enc_m,
-         cl.payer_name, cl.receiver_name, cl.clinician_name, cl.department,
-         ca.ra_n, ca.paid, ca.lnet, ca.last_ra, ca.dcode, ca.ddesc
-  FROM ca JOIN claims cl ON cl.id = ca.lid WHERE {where}),
 ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
   SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
          nullif(r.denial_code, '') dcode, r.denial_description ddesc, coalesce(r.net_amount, 0) rnet
   FROM remittances r JOIN k USING (facility_id, claim_id)),
-d2 AS (   -- Claim Cycle V2 amount: original net; 0 -> latest RA net; floored at total paid (one join to p)
-  SELECT c.id, c.facility_id, c.claim_id, c.sub_m, c.enc_m, c.payer_name, c.receiver_name, c.clinician_name,
-         c.department, k.net, coalesce(c.resub_net, 0) resub_net, coalesce(c.recons_net, 0) recons_net,
-         c.ra_n IS NOT NULL remitted, least(greatest(coalesce(c.paid, 0), 0), k.net) paid,
-         CASE WHEN c.ra_n IS NOT NULL THEN greatest(k.net - coalesce(c.paid, 0), 0) ELSE 0 END denial,
-         coalesce(c.ra_n, 0) ra_n, c.last_ra, c.dcode, c.ddesc
-  FROM c
-  CROSS JOIN LATERAL (SELECT CASE WHEN c.ra_n IS NULL THEN coalesce(c.onet, c.net)
-       ELSE greatest(CASE WHEN coalesce(c.onet, c.net) = 0 THEN coalesce(c.lnet, 0) ELSE coalesce(c.onet, c.net) END,
-                     coalesce(c.paid, 0)) END net) k),
-cc AS (   -- Denied / In progress exactly as the half-yearly report (Final Rejection + Resub Rejected)
-  SELECT id, facility_id, claim_id, net, sub_m, enc_m, payer_name, receiver_name, clinician_name, department,
-         remitted, paid, dcode, ddesc,
-         CASE WHEN resub_net = 0 AND denial > 0 AND NOT (last_ra > current_date - 21) THEN denial ELSE 0 END
-           + CASE WHEN resub_net > 0 AND ra_n >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END denied,
-         CASE WHEN NOT remitted THEN 0
-              WHEN recons_net > 0 THEN greatest(least(recons_net, denial), 0)
-              WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, denial), 0)
-              WHEN resub_net = 0 AND denial > 0 AND last_ra > current_date - 21 THEN denial ELSE 0 END in_progress
-  FROM d2)
+cc AS (
+  SELECT cl.id, ca.facility_id, ca.claim_id, ca.net, to_char(cl.submission_date, 'YYYY-MM') sub_m,
+         to_char(ca.enc0, 'YYYY-MM') enc_m, cl.payer_name, cl.receiver_name, cl.clinician_name, cl.department,
+         ca.remitted, least(greatest(ca.paid, 0), ca.net) paid, ca.dcode, ca.ddesc, ca.denied, ca.in_progress
+  FROM ca JOIN claims cl ON cl.id = ca.lid WHERE {where})
 """
 
 _CLAIMS_SQL = _CYCLE_CTE + "SELECT * FROM cc"

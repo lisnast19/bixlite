@@ -2083,7 +2083,9 @@ CLAIM_CYCLE_V2_COLS = [
     "Submission Count", "Current Submission Stage", "Sub Rank",
     "RA Count", "Current RA Rank",
     "Claim Cycle Status",
-    "Net Submitted",          # initial submission net only (S1)
+    "Net Submitted",          # claim value: latest Correction's net if corrected, else S1 net (shared calculation)
+    "Original Net",           # S1 net before any correction
+    "Reduced by Correction",  # Original Net − corrected net when a correction lowered it (not a payer denial)
     "RA Net Amount",          # remittances.net_amount from the FIRST RA received; 0 if no RA
     "Resub Amount",           # net from 1st resubmission (S2); 0 if none
     "Recons Amount",          # net from reconciliation resubmission (S3); 0 if none
@@ -2882,14 +2884,17 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
         claim_where += " AND c.encounter_type = :encounter_type"
         params["encounter_type"] = encounter_type
 
-    # Date filter always on encounter_start (consistent with all V2 reports)
+    # Date filter on the ORIGINAL submission's treatment date (a correction may change the date), the same claim
+    # set as the Dashboard, Analytics and the PDF reports. Applied in `scope` only; the other CTEs take every
+    # submission of the claims in scope.
+    date_where = "true"
     # Plain range on the column (not DATE(...)) so the planner estimates the row count
     # correctly; a wrapped column made it expect ~10 rows and pick quadratic nested loops.
     if date_from:
-        claim_where += " AND c.encounter_start >= CAST(:date_from AS date)"
+        date_where += " AND c.encounter_start >= CAST(:date_from AS date)"
         params["date_from"] = str(date_from)
     if date_to:
-        claim_where += " AND c.encounter_start < CAST(:date_to AS date) + 1"
+        date_where += " AND c.encounter_start < CAST(:date_to AS date) + 1"
         params["date_to"] = str(date_to)
 
     sql = _text(f"""
@@ -2898,7 +2903,7 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
             -- instead of scanning every RA the facility has ever received.
             SELECT DISTINCT c.facility_id, c.claim_id
             FROM claims c
-            WHERE {claim_where}
+            WHERE {claim_where} AND c.resubmission_key = '' AND {date_where}
         ),
         sub_ranked AS (
             -- Rank each claim row by its submission level (1=Initial, 2=Resub, 3=Recons).
@@ -2931,15 +2936,15 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
                     END DESC,
                     c.id DESC   -- tie-break: latest row wins when same sub_rank
                 ) AS latest_sub_rn
-            FROM claims c
+            FROM claims c JOIN scope sc ON sc.facility_id = c.facility_id AND sc.claim_id = c.claim_id
             WHERE {claim_where}
         ),
         sub_counts AS (
             -- Total distinct submission levels per claim
-            SELECT facility_id, claim_id, COUNT(*) AS sub_count
-            FROM claims c
+            SELECT c.facility_id, c.claim_id, COUNT(*) AS sub_count
+            FROM claims c JOIN scope sc ON sc.facility_id = c.facility_id AND sc.claim_id = c.claim_id
             WHERE {claim_where}
-            GROUP BY facility_id, claim_id
+            GROUP BY c.facility_id, c.claim_id
         ),
         initial_sub AS (
             -- Earliest initial submission row (resubmission_key = '').
@@ -3207,6 +3212,18 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
     rows = db.execute(sql, params).fetchall()
     db.execute(_text("SET LOCAL enable_nestloop = on"))
 
+    # Money columns come from the shared claim-cycle calculation (services/claim_cycle.py, claim_outcome), the
+    # same figures as the Dashboard, Analytics and the PDF reports; the Python rules below are only the fallback
+    # for a claim with no original submission in the data.
+    from ..services import claim_cycle as _cc
+    _cc.ensure(db)
+    _oc = {}
+    if rows:
+        for o in db.execute(_text("""SELECT * FROM claim_outcome(current_date)
+                                     WHERE facility_id = ANY(:f) AND claim_id = ANY(:c)"""),
+                            {"f": sorted({r.facility_id for r in rows}), "c": sorted({str(r.claim_id) for r in rows})}):
+            _oc[(o.facility_id, o.claim_id)] = o
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Claim Cycle V2"
@@ -3315,6 +3332,18 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
         else:
             final_rejection = _f(0)
 
+        _o = _oc.get((r.facility_id, str(r.claim_id)))
+        if _o is not None:   # the shared calculation wins
+            initial_net      = float(_o.net)
+            total_paid       = float(_o.paid)
+            ra_net_effective = float(_o.ra_net)
+            denial_calc      = round(float(_o.denial), 2)
+            resub_net_raw    = float(_o.resub_net)
+            resub_rejected_val = round(float(_o.resub_rejected), 2)
+            final_rejection  = _f(round(float(_o.final_rejection), 2))
+            outstanding      = round(float(_o.outstanding), 2) if (ra_count > 0 or initial_net > 0) else ""
+            variance         = round(initial_net - total_paid, 2) if initial_net > 0 else ""
+
         # Unsettled/AR raw value needed for Resub Receivable before formatting
         unsettled_ar_raw = round(initial_net - ra_net_effective, 2)
 
@@ -3380,6 +3409,8 @@ def _build_claim_cycle_v2(db, facility_id, payer_id, encounter_type,
             f"R{ra_count}" if ra_count > 0 else "",  # e.g. R1, R2, R3
             cycle_st,
             net_sub,
+            _f(float(_o.orig_net)) if _o is not None else net_sub,
+            _f(max(0.0, round(float(_o.orig_net) - float(_o.corr_net), 2))) if _o is not None and _o.corr_net is not None else _f(0),
             ra_net_amt,                               # RA Net Amount (latest RA, capped at Net Submitted)
             resub_amt,
             recons_amt,

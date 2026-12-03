@@ -329,6 +329,7 @@ def build_table(headers, rows, col_widths, total_row=True, rate_col=None, left_c
 
 # ── DB Queries ────────────────────────────────────────────────────────────────
 def get_facilities(conn, facility_filter=None):
+    _ensure_claim_cycle(conn)
     extra = ""
     params = {}
     if facility_filter:
@@ -346,130 +347,21 @@ def get_facilities(conn, facility_filter=None):
         ORDER BY facility_name
     """), {**params, **({"only_fid": int(os.environ["GHAF_FACILITY_ID"])} if os.environ.get("GHAF_FACILITY_ID") else {})}).fetchall()
 
-# Per-claim financials (ClaimCycleV2 logic); params :fid, :s, :e (treatment-date range)
+def _ensure_claim_cycle(conn):
+    """The figures come from the app's shared claim-cycle calculation (claim_outcome in the database, see
+    backend/app/services/claim_cycle.py). Rebuild its per-claim table first if claims/remittances changed."""
+    if conn.execute(text("SELECT claim_cycle_stale()")).scalar():
+        conn.execute(text("CALL claim_cycle_refresh()"))
+        conn.commit()
+
+# Per-claim financials: the shared Claim Cycle V2 calculation; params :fid, :s, :e (treatment-date range)
 PER_CLAIM_CTES = """
-        WITH initial AS (
-            SELECT DISTINCT ON (c.facility_id, c.claim_id)
-                c.facility_id, c.claim_id,
-                c.net_amount                                                AS initial_net,
-                DATE_TRUNC('month', c.encounter_start)::date               AS sub_month
-            FROM claims c
-            WHERE c.facility_id      = :fid
-              AND c.resubmission_key = ''
-              AND c.encounter_start::date >= :s
-              AND c.encounter_start::date <= :e
-            ORDER BY c.facility_id, c.claim_id, c.id ASC
-        ),
-        resub AS (
-            SELECT DISTINCT ON (c.facility_id, c.claim_id)
-                c.facility_id, c.claim_id,
-                c.net_amount AS resub_net
-            FROM claims c
-            JOIN initial i ON i.facility_id = c.facility_id
-                           AND i.claim_id   = c.claim_id
-            WHERE c.facility_id         = :fid
-              AND c.resubmission_key NOT IN ('', 'reconciliation')
-            ORDER BY c.facility_id, c.claim_id, c.id DESC
-        ),
-        recons AS (
-            -- Latest S3 reconciliation row (same as ClaimCycleV2 recons_sub)
-            SELECT DISTINCT ON (c.facility_id, c.claim_id)
-                c.facility_id, c.claim_id,
-                c.net_amount AS recons_net
-            FROM claims c
-            JOIN initial i ON i.facility_id = c.facility_id
-                           AND i.claim_id   = c.claim_id
-            WHERE c.facility_id      = :fid
-              AND c.resubmission_key = 'reconciliation'
-            ORDER BY c.facility_id, c.claim_id, c.id DESC
-        ),
-        ra_agg AS (
-            -- All RAs for the claim: count + total paid (same as ClaimCycleV2 ra_all_agg)
-            SELECT r.facility_id, r.claim_id,
-                   COUNT(*)                         AS ra_count,
-                   COALESCE(SUM(r.paid_amount), 0) AS total_paid
-            FROM remittances r
-            JOIN initial i ON i.facility_id = r.facility_id
-                           AND i.claim_id   = r.claim_id
-            WHERE r.facility_id = :fid
-            GROUP BY r.facility_id, r.claim_id
-        ),
-        latest_ra AS (
-            -- Latest RA net_amount — only used as the zero-net fallback
-            SELECT DISTINCT ON (r.facility_id, r.claim_id)
-                r.facility_id, r.claim_id,
-                r.net_amount AS latest_ra_net,
-                r.remittance_date AS latest_ra_date
-            FROM remittances r
-            JOIN initial i ON i.facility_id = r.facility_id
-                           AND i.claim_id   = r.claim_id
-            WHERE r.facility_id = :fid
-            ORDER BY r.facility_id, r.claim_id, r.id DESC
-        ),
-        base AS (
-            SELECT
-                i.claim_id,
-                i.sub_month,
-                COALESCE(rs.resub_net,  0.0) AS resub_net,
-                COALESCE(rn.recons_net, 0.0) AS recons_net,
-                COALESCE(ra.ra_count,   0)   AS ra_count,
-                COALESCE(ra.total_paid, 0.0) AS paid_amount,
-                lr.latest_ra_date,
-                -- Net Submitted fallbacks (ClaimCycleV2):
-                --   1. S1 net = 0 (never backfilled) → latest RA net
-                --   2. floor at total paid (PRCE-001 delta submissions)
-                GREATEST(
-                    CASE WHEN COALESCE(i.initial_net, 0) = 0
-                              AND COALESCE(lr.latest_ra_net, 0) > 0
-                         THEN lr.latest_ra_net
-                         ELSE COALESCE(i.initial_net, 0) END,
-                    COALESCE(ra.total_paid, 0)
-                ) AS initial_net
-            FROM initial i
-            LEFT JOIN resub     rs USING (facility_id, claim_id)
-            LEFT JOIN recons    rn USING (facility_id, claim_id)
-            LEFT JOIN ra_agg    ra USING (facility_id, claim_id)
-            LEFT JOIN latest_ra lr USING (facility_id, claim_id)
-        ),
-        per_claim AS (
-            SELECT
-                b.*,
-                -- RA Net = Net Submitted when RA received (UAE DHA rule)
-                CASE WHEN b.ra_count > 0 THEN b.initial_net ELSE 0.0 END AS ra_net,
-                -- Denial = Net Submitted − total paid when RA received (≥ 0 after the floor)
-                CASE WHEN b.ra_count > 0
-                     THEN GREATEST(b.initial_net - b.paid_amount, 0.0)
-                     ELSE 0.0 END AS denial
-            FROM base b
-        ),
-        outcome AS (
-            SELECT
-                pc.*,
-                -- Final Rejection: denied, no resub, 21-day window from the latest RA closed
-                CASE WHEN resub_net = 0 AND denial > 0
-                          AND NOT (latest_ra_date IS NOT NULL AND latest_ra_date::date > CURRENT_DATE - 21)
-                     THEN denial ELSE 0 END                                       AS final_rejection,
-                -- Resub Rejected: resub filed AND 2nd RA also denied
-                CASE WHEN resub_net > 0 AND ra_count >= 2 AND denial > 0
-                     THEN LEAST(resub_net, denial) ELSE 0 END                     AS resub_rejected,
-                -- Reconcilable: Resub Rejected with no S3 reconciliation filed yet
-                CASE WHEN resub_net > 0 AND ra_count >= 2 AND denial > 0 AND recons_net = 0
-                     THEN LEAST(resub_net, denial) ELSE 0 END                     AS reconcilable,
-                -- Denied, no resub, still inside the 21-day resubmission window
-                CASE WHEN resub_net = 0 AND denial > 0 AND latest_ra_date IS NOT NULL
-                          AND latest_ra_date::date > CURRENT_DATE - 21
-                     THEN denial ELSE 0 END                                       AS window_open,
-                -- Outstanding: ClaimCycleV2 4-scenario rule + denials inside the 21-day window (= AR Ageing)
-                CASE
-                    WHEN ra_count = 0 THEN initial_net
-                    WHEN recons_net > 0 THEN GREATEST(LEAST(recons_net, denial), 0)
-                    WHEN resub_net > 0 AND ra_count = 1 THEN GREATEST(LEAST(resub_net, denial), 0)
-                    WHEN resub_net = 0 AND denial > 0 AND latest_ra_date IS NOT NULL
-                         AND latest_ra_date::date > CURRENT_DATE - 21 THEN denial
-                    ELSE 0
-                END                                                               AS outstanding,
-                CASE WHEN ra_count = 0 THEN initial_net ELSE 0 END                AS unsettled_ar
-            FROM per_claim pc
+        WITH outcome AS (
+            SELECT claim_id, sub_month, net AS initial_net, ra_net, paid AS paid_amount, ra_count,
+                   resub_net, recons_net, last_ra AS latest_ra_date, denial,
+                   final_rejection, resub_rejected, reconcilable, window_open, outstanding, unsettled_ar
+            FROM claim_outcome(CURRENT_DATE)
+            WHERE facility_id = :fid AND enc0::date >= :s AND enc0::date <= :e
         )
 """
 

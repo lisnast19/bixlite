@@ -764,32 +764,16 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     fr = db.execute(text("""
-        WITH k AS (   -- precomputed per-claim ingredients (services/claim_cycle.py); month = ORIGINAL treatment date
-          SELECT * FROM claim_cycle WHERE enc0 >= :d0 AND enc0 < :d1 AND facility_id = ANY(:ids)),
-        c2 AS (SELECT k.facility_id, k.claim_id, k.enc0 encounter_start,
-                      upper(coalesce(nullif(cl.receiver_id, ''), cl.payer_id)) rec, k.paid, k.ra_n, k.last_ra,
-                      k.resub_net, k.recons_net,
-                      CASE WHEN k.ra_n IS NULL THEN coalesce(k.onet, cl.net_amount, 0)
-                           ELSE greatest(CASE WHEN coalesce(k.onet, cl.net_amount, 0) = 0 THEN coalesce(k.lnet, 0)
-                                              ELSE coalesce(k.onet, cl.net_amount, 0) END, coalesce(k.paid, 0)) END net
-               FROM k JOIN claims cl ON cl.id = k.lid),
-        x0 AS (SELECT facility_id, claim_id, encounter_start, rec, net, last_ra,
-                      CASE WHEN ra_n IS NOT NULL THEN last_ra END first_ra, coalesce(ra_n, 0) ra_n,
-                      coalesce(resub_net, 0) resub_net, coalesce(recons_net, 0) recons_net,
-                      greatest(net - coalesce(paid, 0), 0) unpaid
-               FROM c2),
-        x AS (SELECT x0.*,   -- denied exactly as the half-yearly report: Final Rejection + Resub Rejected
-                     CASE WHEN resub_net = 0 AND unpaid > 0 AND NOT (last_ra > current_date - 21) THEN unpaid ELSE 0 END
-                       + CASE WHEN resub_net > 0 AND ra_n >= 2 AND unpaid > 0 THEN least(resub_net, unpaid) ELSE 0 END fden
-              FROM x0)
-        SELECT facility_id, to_char(encounter_start, 'YYYY-MM') m, rec, count(*) n, count(first_ra) rn,
-               coalesce(sum(net) FILTER (WHERE first_ra IS NOT NULL), 0) rnet,
-               coalesce(sum(fden) FILTER (WHERE first_ra IS NOT NULL), 0) den,
-               count(*) FILTER (WHERE first_ra IS NOT NULL AND fden > 0.5) dn,
-               coalesce(sum(CASE WHEN first_ra IS NULL THEN 0   -- in progress, as the report's Outstanding (with an RA)
-                    WHEN recons_net > 0 THEN greatest(least(recons_net, unpaid), 0)
-                    WHEN resub_net > 0 AND ra_n = 1 THEN greatest(least(resub_net, unpaid), 0)
-                    WHEN resub_net = 0 AND unpaid > 0 AND last_ra > current_date - 21 THEN unpaid ELSE 0 END), 0) pend
+        WITH x AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); month = ORIGINAL treatment date
+          SELECT o.facility_id, o.enc0 encounter_start, upper(coalesce(nullif(cl.receiver_id, ''), cl.payer_id)) rec,
+                 o.remitted, o.net, o.denied fden, o.in_progress
+          FROM claim_outcome(current_date) o JOIN claims cl ON cl.id = o.lid
+          WHERE o.enc0 >= :d0 AND o.enc0 < :d1 AND o.facility_id = ANY(:ids))
+        SELECT facility_id, to_char(encounter_start, 'YYYY-MM') m, rec, count(*) n, count(*) FILTER (WHERE remitted) rn,
+               coalesce(sum(net) FILTER (WHERE remitted), 0) rnet,
+               coalesce(sum(fden) FILTER (WHERE remitted), 0) den,
+               count(*) FILTER (WHERE remitted AND fden > 0.5) dn,
+               coalesce(sum(in_progress), 0) pend
         FROM x GROUP BY 1, 2, 3
     """), {"d0": d0g, "d1": d1g, "ids": ids}).all()
     from collections import defaultdict as _dd4
