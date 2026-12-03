@@ -28,38 +28,37 @@ TTL = 3600
 _cache: dict = {}
 
 _SQL = """
-WITH c AS (
-  SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, encounter_start, submission_date,
-         coalesce(net_amount, 0) net, coalesce(resubmission_count, 0) > 0 OR resubmission_type IS NOT NULL resub,
-         -- SN 03/2019 3.9.4: emergency (encounter type with Emergency Room) RA due in 7 days, else 45 (3.9.1)
-         CASE WHEN coalesce((encounter_type IN ('2', '4', '6') OR (encounter_type ILIKE '%emergency%' AND encounter_type NOT ILIKE '%no emergency%')), false) THEN 7 ELSE 45 END sn_days
+WITH k AS MATERIALIZED (   -- claims whose ORIGINAL submission falls in the dates (a correction may change the date)
+  SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, encounter_start enc0
   FROM claims
-  WHERE encounter_start >= :d0 AND encounter_start < :d1 AND (CAST(:f AS int) IS NULL OR facility_id = :f)
+  WHERE resubmission_key = '' AND encounter_start >= :d0 AND encounter_start < :d1
+    AND (CAST(:f AS int) IS NULL OR facility_id = :f)
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')
-  ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
-  SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
-  FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
-  ORDER BY o.facility_id, o.claim_id, o.id),
-rv AS (   -- latest resubmission and latest reconciliation net (Claim Cycle V2)
+  ORDER BY facility_id, claim_id, id),
+ca AS (   -- one pass over the claim's submissions (Claim Cycle V2)
   SELECT x.facility_id, x.claim_id,
+         (array_agg(x.id ORDER BY x.submission_date DESC NULLS LAST, x.id DESC))[1] lid,
+         (array_agg(coalesce(x.net_amount, 0) ORDER BY x.id) FILTER (WHERE x.resubmission_key = ''))[1] onet,
          (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key NOT IN ('', 'reconciliation')))[1] resub_net,
          (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
-  FROM claims x JOIN c USING (facility_id, claim_id) WHERE coalesce(x.resubmission_key, '') <> '' GROUP BY 1, 2),
+  FROM claims x JOIN k USING (facility_id, claim_id) GROUP BY 1, 2),
 p AS (   -- every RA row counts (the same RA file id is reused across a claim's RAs)
   SELECT r.facility_id, r.claim_id, count(*) ra_n, sum(coalesce(r.paid_amount, 0)) paid,
          (array_agg(coalesce(r.net_amount, 0) ORDER BY r.id DESC))[1] lnet,
          (array_agg(r.remittance_date::date ORDER BY r.id DESC))[1] last_ra
-  FROM remittances r JOIN c USING (facility_id, claim_id) GROUP BY 1, 2),
-cn AS (   -- Claim Cycle V2: original net; 0 -> latest RA net; floored at total paid
-  SELECT c.*, p.claim_id IS NOT NULL remitted, coalesce(p.ra_n, 0) ra_n, p.last_ra, coalesce(p.paid, 0) tpaid,
-         coalesce(rv.resub_net, 0) resub_net, coalesce(rv.recons_net, 0) recons_net,
-         CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
-              ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0) ELSE coalesce(o.onet, c.net) END,
-                            coalesce(p.paid, 0)) END cnet
-  FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)
-  LEFT JOIN rv USING (facility_id, claim_id)),
-dn AS (SELECT cn.*, CASE WHEN remitted THEN greatest(cnet - tpaid, 0) ELSE 0 END denial FROM cn),
+  FROM remittances r JOIN k USING (facility_id, claim_id) GROUP BY 1, 2),
+dn AS (
+  SELECT k.enc0 encounter_start, cl.submission_date, p.claim_id IS NOT NULL remitted, coalesce(p.ra_n, 0) ra_n, p.last_ra,
+         coalesce(p.paid, 0) tpaid, coalesce(ca.resub_net, 0) resub_net, coalesce(ca.recons_net, 0) recons_net,
+         coalesce(cl.resubmission_count, 0) > 0 OR cl.resubmission_type IS NOT NULL resub,
+         -- SN 03/2019 3.9.4: emergency (encounter type with Emergency Room) RA due in 7 days, else 45 (3.9.1)
+         CASE WHEN coalesce((cl.encounter_type IN ('2', '4', '6') OR (cl.encounter_type ILIKE '%emergency%' AND cl.encounter_type NOT ILIKE '%no emergency%')), false) THEN 7 ELSE 45 END sn_days,
+         n.cnet, CASE WHEN p.claim_id IS NOT NULL THEN greatest(n.cnet - coalesce(p.paid, 0), 0) ELSE 0 END denial
+  FROM k JOIN ca ON ca.facility_id = k.facility_id AND ca.claim_id = k.claim_id JOIN claims cl ON cl.id = ca.lid
+  LEFT JOIN p ON p.facility_id = k.facility_id AND p.claim_id = k.claim_id
+  CROSS JOIN LATERAL (SELECT CASE WHEN p.claim_id IS NULL THEN coalesce(ca.onet, cl.net_amount, 0)   -- original net;
+       ELSE greatest(CASE WHEN coalesce(ca.onet, cl.net_amount, 0) = 0 THEN coalesce(p.lnet, 0)      -- 0 -> latest RA net;
+                          ELSE coalesce(ca.onet, cl.net_amount, 0) END, coalesce(p.paid, 0)) END cnet) n),   -- floor at paid
 x AS (   -- outcome per claim, same rules as the half-yearly report / Claim Cycle V2
   SELECT to_char(encounter_start, 'YYYY-MM') m, cnet net, resub, remitted, least(greatest(tpaid, 0), cnet) paid,
          CASE WHEN resub_net = 0 AND denial > 0 AND NOT (last_ra > current_date - 21) THEN denial ELSE 0 END
@@ -133,6 +132,7 @@ def warm():
 
 def _build(db, facility_id, d0, d1):
     key = (facility_id, d0, d1)
+    db.execute(text("SET LOCAL work_mem = '64MB'"))   # claim-cycle sorts; transaction-scoped
     rows = db.execute(text(_SQL), {"f": facility_id, "d0": d0, "d1": d1 + timedelta(days=1)}).mappings().all()
     months = [{"month": r["m"], **{k: int(r[k] or 0) for k in COUNTS}, **{k: round(float(r[k] or 0), 2) for k in AMOUNTS}}
               for r in rows]

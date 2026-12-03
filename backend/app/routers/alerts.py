@@ -761,15 +761,21 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     # RA, or no resubmission yet but still inside the 21-day window, SN 3.8.1). ~11-17% stays "awaiting a
     # resubmission RA" even 6+ months on (payer never answers), so 0% is never reached.
     d0g, d1g = _month_start(today, 11), _month_start(today, 1)
+    db.execute(text("SET LOCAL work_mem = '64MB'"))   # claim-cycle sorts; transaction-scoped
     fr = db.execute(text("""
-        WITH c AS (
-          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, encounter_start, coalesce(net_amount, 0) net,
-                 upper(coalesce(nullif(receiver_id, ''), payer_id)) rec
-          FROM claims WHERE encounter_start >= :d0 AND encounter_start < :d1 AND facility_id = ANY(:ids)
-          ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
+        WITH s1 AS (   -- original submission's treatment date decides the month (Claim Cycle V2)
+          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, encounter_start enc0 FROM claims
+          WHERE resubmission_key = '' AND encounter_start >= :d0 AND encounter_start < :d1
+            AND facility_id = ANY(:ids)
+          ORDER BY facility_id, claim_id, id),
+        c AS (
+          SELECT DISTINCT ON (x.facility_id, x.claim_id) x.facility_id, x.claim_id, s1.enc0 encounter_start,
+                 coalesce(x.net_amount, 0) net, upper(coalesce(nullif(x.receiver_id, ''), x.payer_id)) rec
+          FROM claims x JOIN s1 USING (facility_id, claim_id)
+          ORDER BY x.facility_id, x.claim_id, x.submission_date DESC NULLS LAST, x.id DESC),
         o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
           SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
-          FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
+          FROM claims o JOIN c USING (facility_id, claim_id) WHERE o.resubmission_key = ''
           ORDER BY o.facility_id, o.claim_id, o.id),
         ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
           SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date::date d,
@@ -834,7 +840,8 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     dc = _dd4(lambda: _dd4(float))
     for r in db.execute(text("""
         WITH c AS (SELECT DISTINCT facility_id, claim_id, to_char(encounter_start, 'YYYY-MM') m FROM claims
-                   WHERE encounter_start >= :d0 AND encounter_start < :d1 AND facility_id = ANY(:ids)),
+                   WHERE resubmission_key = '' AND encounter_start >= :d0 AND encounter_start < :d1
+                     AND facility_id = ANY(:ids)),
         l AS (SELECT DISTINCT ON (r.facility_id, r.claim_id, ad.activity_id) r.facility_id, c.m, ad.denial_code,
                      greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0) amt
               FROM remittances r JOIN c USING (facility_id, claim_id)

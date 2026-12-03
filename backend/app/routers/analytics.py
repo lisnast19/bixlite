@@ -316,61 +316,64 @@ _CYCLE_CACHE: dict = {}
 
 
 def _cycle_where(f: AnalyticsFilters):
-    conds, params = [], {}
+    """(where on the claim's latest row `cl`, facility-only filter, extra filter on the claim set) + params.
+    Dates filter on the ORIGINAL submission's treatment date (a correction may change it) — Claim Cycle V2."""
+    fac, conds, params = [], [], {}
     ids = [int(x) for x in (f.facility_ids or "").split(",") if x.strip().isdigit()]
     if ids:
-        conds.append("facility_id = ANY(:fids)"); params["fids"] = ids
+        fac.append("facility_id = ANY(:fids)"); params["fids"] = ids
     elif f.facility_id:
-        conds.append("facility_id = :fid"); params["fid"] = f.facility_id
+        fac.append("facility_id = :fid"); params["fid"] = f.facility_id
+    fac.append("facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')")
     for col in ("receiver_id", "payer_id", "encounter_type", "department"):
         if getattr(f, col):
-            conds.append(f"{col} = :{col}"); params[col] = getattr(f, col)
+            conds.append(f"cl.{col} = :{col}"); params[col] = getattr(f, col)
+    dts = []
     if f.date_from:
-        conds.append("encounter_start >= :d0"); params["d0"] = f.date_from
+        dts.append("encounter_start >= :d0"); params["d0"] = f.date_from
     if f.date_to:
-        conds.append("encounter_start < :d1"); params["d1"] = f.date_to + timedelta(days=1)
-    conds.append("facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')")
-    return " AND ".join(conds), params
+        dts.append("encounter_start < :d1"); params["d1"] = f.date_to + timedelta(days=1)
+    fwhere = " AND ".join(fac)
+    dwhere = " AND ".join(["resubmission_key = ''"] + dts) if dts else "true"
+    return " AND ".join(conds) or "true", fwhere, dwhere, params
 
 
 _CYCLE_CTE = """
-WITH c AS (
-  SELECT DISTINCT ON (facility_id, claim_id) id, facility_id, claim_id, coalesce(net_amount, 0) net,
-         to_char(submission_date, 'YYYY-MM') sub_m, to_char(encounter_start, 'YYYY-MM') enc_m,
-         payer_name, receiver_name, clinician_name, department
-  FROM claims WHERE {where}
-  ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
-o AS (   -- claim amount = ORIGINAL submission net (a resubmission carries only the resubmitted lines)
-  SELECT DISTINCT ON (o.facility_id, o.claim_id) o.facility_id, o.claim_id, coalesce(o.net_amount, 0) onet
-  FROM claims o JOIN c USING (facility_id, claim_id) WHERE coalesce(o.resubmission_key, '') = ''
-  ORDER BY o.facility_id, o.claim_id, o.id),
-ra AS (
+WITH k AS MATERIALIZED (   -- claims in scope: dates apply to the ORIGINAL submission's treatment date
+  SELECT DISTINCT facility_id, claim_id FROM claims WHERE {fwhere} AND {dwhere}),
+ca AS (   -- one pass over the claim's submissions (Claim Cycle V2)
+  SELECT facility_id, claim_id,
+         (array_agg(id ORDER BY submission_date DESC NULLS LAST, id DESC))[1] lid,
+         (array_agg(coalesce(net_amount, 0) ORDER BY id) FILTER (WHERE resubmission_key = ''))[1] onet,
+         (array_agg(encounter_start ORDER BY id) FILTER (WHERE resubmission_key = ''))[1] enc0,
+         (array_agg(net_amount ORDER BY id DESC) FILTER (WHERE resubmission_key NOT IN ('', 'reconciliation')))[1] resub_net,
+         (array_agg(net_amount ORDER BY id DESC) FILTER (WHERE resubmission_key = 'reconciliation'))[1] recons_net
+  FROM claims JOIN k USING (facility_id, claim_id) GROUP BY 1, 2),
+c AS (   -- latest submission's details; month = ORIGINAL submission's treatment date
+  SELECT cl.id, ca.facility_id, ca.claim_id, coalesce(cl.net_amount, 0) net, ca.onet, ca.resub_net, ca.recons_net,
+         to_char(cl.submission_date, 'YYYY-MM') sub_m, to_char(ca.enc0, 'YYYY-MM') enc_m,
+         cl.payer_name, cl.receiver_name, cl.clinician_name, cl.department
+  FROM ca JOIN claims cl ON cl.id = ca.lid WHERE ca.enc0 IS NOT NULL AND {where}),
+ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
   SELECT r.id, r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid, r.remittance_date,
          nullif(r.denial_code, '') dcode, r.denial_description ddesc, coalesce(r.net_amount, 0) rnet
-  FROM remittances r JOIN c USING (facility_id, claim_id)),   -- every RA row (RA file ids are reused across RAs)
-rv AS (
-  SELECT x.facility_id, x.claim_id,
-         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key NOT IN ('', 'reconciliation')))[1] resub_net,
-         (array_agg(x.net_amount ORDER BY x.id DESC) FILTER (WHERE x.resubmission_key = 'reconciliation'))[1] recons_net
-  FROM claims x JOIN c USING (facility_id, claim_id) WHERE coalesce(x.resubmission_key, '') <> '' GROUP BY 1, 2),
+  FROM remittances r JOIN k USING (facility_id, claim_id)),
 p AS (
   SELECT facility_id, claim_id, sum(paid) paid, (array_agg(rnet ORDER BY id DESC))[1] lnet, count(*) ra_n,
          (array_agg(remittance_date::date ORDER BY id DESC))[1] last_ra,
          (array_agg(dcode ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] dcode,
          (array_agg(ddesc ORDER BY remittance_date DESC, id DESC) FILTER (WHERE dcode IS NOT NULL))[1] ddesc
   FROM ra GROUP BY 1, 2),
-c2 AS (   -- Claim Cycle V2: original net; 0 -> latest RA net; floored at total paid
-  SELECT c.id, c.facility_id, c.claim_id, c.sub_m, c.enc_m, c.payer_name, c.receiver_name, c.clinician_name, c.department,
-         CASE WHEN p.claim_id IS NULL THEN coalesce(o.onet, c.net)
-              ELSE greatest(CASE WHEN coalesce(o.onet, c.net) = 0 THEN coalesce(p.lnet, 0) ELSE coalesce(o.onet, c.net) END,
-                            coalesce(p.paid, 0)) END net
-  FROM c LEFT JOIN o USING (facility_id, claim_id) LEFT JOIN p USING (facility_id, claim_id)),
-d2 AS (
-  SELECT c.*, p.claim_id IS NOT NULL remitted, least(greatest(coalesce(p.paid, 0), 0), c.net) paid,
-         CASE WHEN p.claim_id IS NOT NULL THEN greatest(c.net - coalesce(p.paid, 0), 0) ELSE 0 END denial,
-         coalesce(p.ra_n, 0) ra_n, p.last_ra, coalesce(rv.resub_net, 0) resub_net, coalesce(rv.recons_net, 0) recons_net,
-         p.dcode, p.ddesc
-  FROM c2 c LEFT JOIN p USING (facility_id, claim_id) LEFT JOIN rv USING (facility_id, claim_id)),
+d2 AS (   -- Claim Cycle V2 amount: original net; 0 -> latest RA net; floored at total paid (one join to p)
+  SELECT c.id, c.facility_id, c.claim_id, c.sub_m, c.enc_m, c.payer_name, c.receiver_name, c.clinician_name,
+         c.department, k.net, coalesce(c.resub_net, 0) resub_net, coalesce(c.recons_net, 0) recons_net,
+         p.claim_id IS NOT NULL remitted, least(greatest(coalesce(p.paid, 0), 0), k.net) paid,
+         CASE WHEN p.claim_id IS NOT NULL THEN greatest(k.net - coalesce(p.paid, 0), 0) ELSE 0 END denial,
+         coalesce(p.ra_n, 0) ra_n, p.last_ra, p.dcode, p.ddesc
+  FROM c LEFT JOIN p USING (facility_id, claim_id)
+  CROSS JOIN LATERAL (SELECT CASE WHEN p.claim_id IS NULL THEN coalesce(c.onet, c.net)
+       ELSE greatest(CASE WHEN coalesce(c.onet, c.net) = 0 THEN coalesce(p.lnet, 0) ELSE coalesce(c.onet, c.net) END,
+                     coalesce(p.paid, 0)) END net) k),
 cc AS (   -- Denied / In progress exactly as the half-yearly report (Final Rejection + Resub Rejected)
   SELECT id, facility_id, claim_id, net, sub_m, enc_m, payer_name, receiver_name, clinician_name, department,
          remitted, paid, dcode, ddesc,
@@ -439,8 +442,9 @@ def _cycle_rows(db: Session, f: AnalyticsFilters, kind: str):
     hit = _CYCLE_CACHE.get(key)
     if hit and time.time() - hit[0] < 3600:
         return hit[1]
-    where, params = _cycle_where(f)
-    sql = (_CLAIMS_SQL if kind == "claims" else _LINES_SQL).format(where=where)
+    where, fwhere, dwhere, params = _cycle_where(f)
+    sql = (_CLAIMS_SQL if kind == "claims" else _LINES_SQL).format(where=where, fwhere=fwhere, dwhere=dwhere)
+    db.execute(text("SET LOCAL work_mem = '64MB'"))   # claim-cycle sorts; transaction-scoped
     rows = db.execute(text(sql), params).mappings().all()
     _CYCLE_CACHE[key] = (time.time(), rows)
     if len(_CYCLE_CACHE) > 60:
@@ -598,8 +602,9 @@ def remittance_report(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    where, params = _cycle_where(f)
-    rows = db.execute(text(_REMIT_SQL.format(where=where)), params).mappings().all()
+    where, fwhere, dwhere, params = _cycle_where(f)
+    db.execute(text("SET LOCAL work_mem = '64MB'"))   # claim-cycle sorts; transaction-scoped
+    rows = db.execute(text(_REMIT_SQL.format(where=where, fwhere=fwhere, dwhere=dwhere)), params).mappings().all()
     remitted = [r for r in rows if r["remitted"]]
     total_paid = round(sum(float(r["paid"]) for r in remitted), 2)
     total_denied = round(sum(float(r["denied"]) for r in remitted), 2)
