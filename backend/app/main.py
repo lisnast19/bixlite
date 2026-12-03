@@ -72,6 +72,8 @@ def on_startup() -> None:
     from .services import scrub_inbox
     scrub_inbox.start()                        # ~/Downloads/*to Scrub* → Claim scrubber sessions
     threading.Thread(target=_warm_caches, daemon=True).start()
+    from .services import claim_cycle
+    claim_cycle.start()                        # precomputed claim-cycle table, rebuilt when claims/RAs change
     threading.Thread(target=_nightly_scrub_catchup, daemon=True).start()
 
 
