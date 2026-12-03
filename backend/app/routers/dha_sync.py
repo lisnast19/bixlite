@@ -558,8 +558,44 @@ def fetch_health(
                                            "last_run_at", "last_success_at")},
                     "hours_since_success": hours, "alert": bool(reasons),
                     "reason": "; ".join(reasons) or None, "error": err})
+    from .alerts import _stopped_facilities
+    stopped = _stopped_facilities()
+    out = [o for o in out if o["facility_id"] not in stopped]   # service stopped: data kept, no alerts
+    gaps = _data_gaps(db, params.get("fids"), stopped, now)
     return {"stale_hours": stale_hours, "generated_at": now, "items": out,
-            "alerts": sum(1 for o in out if o["alert"])}
+            "alerts": sum(1 for o in out if o["alert"]) + len(gaps), "data_gaps": gaps}
+
+
+_FILE_LABEL = {"ClaimSubmission": "DHA claim files", "RemittanceAdvice": "DHA remittance files",
+               "RiayatiClaimSubmission": "Riayati claim files", "RiayatiRemittanceAdvice": "Riayati remittance files"}
+
+
+def _data_gaps(db: Session, fids, stopped: set, now) -> list:
+    """Fetches that 'succeed' but bring in nothing new: per facility and file type, flag when the days since the
+    last new file exceed both 3 days and the longest gap between files in the previous 60 days (so a clinic that
+    submits once a month is judged by its own rhythm). Only types with at least 5 files in 60 days."""
+    rows = db.execute(text("""
+        WITH r AS (
+          SELECT facility_id, xml_type, fetched_at::date d FROM raw_xml_store
+          WHERE fetched_at > now() - interval '60 days' AND (CAST(:fids AS int[]) IS NULL OR facility_id = ANY(:fids))
+          GROUP BY 1, 2, 3),
+        g AS (SELECT facility_id, xml_type, d, d - lag(d) OVER (PARTITION BY facility_id, xml_type ORDER BY d) gap FROM r)
+        SELECT g.facility_id, f.facility_name, g.xml_type, max(g.d) last_d, count(*) n, coalesce(max(g.gap), 0) max_gap
+        FROM g JOIN facilities f ON f.id = g.facility_id AND f.is_active AND f.facility_code <> 'GHAF-001'
+        GROUP BY 1, 2, 3 HAVING count(*) >= 5
+    """), {"fids": fids}).mappings().all()
+    today = now.date()
+    out = []
+    for r in rows:
+        if r["facility_id"] in stopped or r["xml_type"] not in _FILE_LABEL:
+            continue
+        days = (today - r["last_d"]).days
+        if days > max(3, r["max_gap"]):
+            out.append({"facility_id": r["facility_id"], "facility_name": r["facility_name"],
+                        "source": _FILE_LABEL[r["xml_type"]], "last_new_file": r["last_d"].isoformat(),
+                        "days_since": days, "usual_max_gap": r["max_gap"],
+                        "reason": f"no new {_FILE_LABEL[r['xml_type']]} for {days} days (longest gap before: {r['max_gap']} days)"})
+    return sorted(out, key=lambda x: -x["days_since"])
 
 
 # ---------------------------------------------------------------------------

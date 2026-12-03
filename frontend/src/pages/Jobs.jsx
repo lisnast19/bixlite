@@ -110,13 +110,24 @@ function FetchHealth() {
           <p className="mt-0.5 text-sm text-slate-500">
             {ok
               ? `All ${data.items.length} facility sources fetched successfully in the last ${data.stale_hours} hours.`
-              : `${data.alerts} of ${data.items.length} facility sources need attention: last run failed or nothing fetched in ${data.stale_hours} hours.`}
+              : `${data.alerts} ${data.alerts === 1 ? "issue needs" : "issues need"} attention: a failed run, nothing fetched in ${data.stale_hours} hours, or runs that succeed but bring in no new files.`}
           </p>
         </div>
         <button className="text-sm font-medium text-ghaf-600 hover:underline" onClick={() => setShowAll(v => !v)}>
           {showAll ? "Show alerts only" : "Show all sources"}
         </button>
       </div>
+      {(data.data_gaps || []).length > 0 && (
+        <div className="mt-3 rounded-lg bg-denied/5 p-3">
+          <p className="text-sm font-semibold text-denied">No new data coming in</p>
+          <p className="text-xs text-slate-500">The fetch runs and reports success, but no new files have arrived for longer than this facility's usual gap. Check the portal login or the facility's licence.</p>
+          <ul className="mt-2 space-y-1 text-sm">
+            {data.data_gaps.map((g) => (
+              <li key={`${g.facility_id}-${g.source}`}><span className="font-medium">{g.facility_name}</span> · {g.reason}; last new file {g.last_new_file}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {rows.length > 0 && (
         <div className="mt-3 overflow-x-auto">
           <table className="w-full text-sm">

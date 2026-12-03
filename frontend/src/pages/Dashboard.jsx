@@ -190,6 +190,12 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [tab, setTab] = useState("cycle");
+  const [fetchIssues, setFetchIssues] = useState(0);
+
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    apiClient.get("/dha-sync/fetch-health").then((r) => setFetchIssues(r.data.alerts || 0)).catch(() => {});
+  }, [isSuperAdmin]);
 
   useEffect(() => {
     apiClient.get("/facilities")
@@ -221,6 +227,12 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6">
+      {fetchIssues > 0 && (
+        <Link to="/jobs" className="flex items-center justify-between gap-3 rounded-xl border border-denied/30 bg-denied/5 px-4 py-3 text-sm text-denied hover:bg-denied/10">
+          <span><b>{fetchIssues} fetch {fetchIssues === 1 ? "issue" : "issues"}:</b> a facility's data may be out of date, so its figures here may be incomplete.</span>
+          <span className="whitespace-nowrap font-medium">See Fetch health →</span>
+        </Link>
+      )}
       {/* ── Hero ── */}
       <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-ink-deep via-ink to-ghaf-800 px-5 pb-24 pt-7 text-white sm:px-8">
         <div className="pointer-events-none absolute -right-24 -top-24 h-72 w-72 rounded-full bg-ghaf-400/30 blur-3xl" />
