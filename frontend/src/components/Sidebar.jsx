@@ -69,6 +69,7 @@ export const NAV_SECTIONS = [
     items: [
       { to: "/analytics", label: "Analytics & reports", icon: "analytics" },
       { to: "/turnaround", label: "Payer turnaround", icon: "jobs" },
+      { to: "/recovery", label: "Recovery tracker", icon: "resub" },
       { to: "/report-packs", label: "Client report packs", icon: "packs" },
       { to: "/clinical-profiles", label: "Clinical profiles", icon: "profiles", roles: WORK },
     ],

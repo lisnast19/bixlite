@@ -20,6 +20,7 @@ const ResubWorklist = lazy(() => import("./pages/ResubWorklist"));
 const ReportPacks = lazy(() => import("./pages/ReportPacks"));
 const Alerts = lazy(() => import("./pages/Alerts"));
 const Turnaround = lazy(() => import("./pages/Turnaround"));
+const Recovery = lazy(() => import("./pages/Recovery"));
 const DenialTrends = lazy(() => import("./pages/DenialTrends"));
 const AccountSecurity = lazy(() => import("./pages/AccountSecurity"));
 const Users = lazy(() => import("./pages/Users"));
@@ -63,6 +64,7 @@ export default function App() {
           <Route path="/denial-trends" element={<DenialTrends />} />
           <Route path="/alerts" element={<Alerts />} />
           <Route path="/turnaround" element={<Turnaround />} />
+          <Route path="/recovery" element={<Recovery />} />
           <Route path="/resub-worklist" element={<ResubWorklist />} />
         </Route>
       </Route>

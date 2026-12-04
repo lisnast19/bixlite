@@ -64,10 +64,11 @@ BEGIN
            (array_agg(coalesce(net_amount, 0) ORDER BY id DESC))[1] lnet,
            (array_agg(remittance_date::date ORDER BY id DESC))[1] last_ra,
            max(remittance_date::date) max_ra,
+           (array_agg(coalesce(paid_amount, 0) ORDER BY remittance_date, id))[1] fpaid,
            (array_agg(nullif(denial_code, '') ORDER BY remittance_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] dcode,
            (array_agg(denial_description ORDER BY remittance_date DESC, id DESC) FILTER (WHERE nullif(denial_code, '') IS NOT NULL))[1] ddesc
     FROM remittances GROUP BY 1, 2)
-  SELECT ca.*, p.ra_n, p.paid, p.lnet, p.last_ra, p.max_ra, p.dcode, p.ddesc
+  SELECT ca.*, p.ra_n, p.paid, p.lnet, p.last_ra, p.max_ra, p.fpaid, p.dcode, p.ddesc
   FROM ca LEFT JOIN p ON p.facility_id = ca.facility_id AND p.claim_id = ca.claim_id
   WHERE ca.enc0 IS NOT NULL;
   CREATE UNIQUE INDEX claim_cycle_new_pk ON claim_cycle_new (facility_id, claim_id);
@@ -148,8 +149,8 @@ def install(db) -> None:
     if not db.execute(text("SELECT to_regclass('claim_cycle') IS NOT NULL")).scalar():
         db.execute(text("CALL claim_cycle_refresh()")); db.commit()
     elif not db.execute(text("SELECT count(*) FROM information_schema.columns WHERE table_name = 'claim_cycle' "
-                             "AND column_name = 'corr_net'")).scalar():
-        db.execute(text("CALL claim_cycle_refresh()")); db.commit()   # table from before has_recons
+                             "AND column_name = 'fpaid'")).scalar():
+        db.execute(text("CALL claim_cycle_refresh()")); db.commit()   # table from before fpaid (first RA paid, recovery tracker)
     db.execute(text("DROP FUNCTION IF EXISTS claim_outcome(date)"))
     db.execute(text(_OUTCOME))
     db.commit()
@@ -181,7 +182,8 @@ def rebuild() -> float:
 
 def _clear_caches():
     try:
-        from ..routers import analytics, dashboard
+        from ..routers import analytics, dashboard, recovery
+        recovery._cache.clear()
         dashboard._cache.clear()
         analytics._CYCLE_CACHE.clear()
         analytics._REPORT_CACHE.clear()
