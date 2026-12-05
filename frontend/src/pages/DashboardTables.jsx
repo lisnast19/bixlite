@@ -1,3 +1,4 @@
+import { useState } from "react";
 import useAnalyticsReport from "../hooks/useAnalyticsReport";
 import DataTable from "../components/DataTable";
 import { currency, number, percent } from "../utils/format";
@@ -122,6 +123,7 @@ export default function DashboardTables({ tab, facilityId, range }) {
     return (
       <div className="space-y-4">
         {note}
+        <DenialRate k={data.kpis} />
         <Block title="By denial code" hint={hintTop(data.by_code)}>
           <DataTable rows={top(data.by_code, "amount")} columns={[
             { key: "code", label: "Code" },
@@ -159,6 +161,35 @@ export default function DashboardTables({ tab, facilityId, range }) {
           { key: "claimed_amount", label: "Claimed", render: currency },
         ]} />
       </Block>
+    </div>
+  );
+}
+
+// Denial rate shown both ways: by amount (headline, same as the Dashboard) or by claim count
+function DenialRate({ k }) {
+  const [mode, setMode] = useState("amount");
+  if (!k || k.denial_rate_amount_pct == null) return null;
+  const byAmt = mode === "amount";
+  const v = byAmt ? k.denial_rate_amount_pct : k.denial_rate_count_pct;
+  const sub = byAmt
+    ? `${currency(k.total_denial_amount)} denied of ${currency(k.total_net_amount)} net`
+    : `${number(k.denied_claims)} of ${number(k.claim_count)} claims have any unpaid amount`;
+  return (
+    <div className="gh-card flex flex-wrap items-center gap-4 p-4">
+      <div>
+        <p className="gh-eyebrow">Denial rate {byAmt ? "(by amount)" : "(by claim count)"}</p>
+        <p className="mt-1 text-2xl font-semibold text-denied">{v}%</p>
+        <p className="text-xs text-slate-500">{sub}</p>
+      </div>
+      <div className="ml-auto inline-flex rounded-lg border border-slate-200 p-0.5 text-xs">
+        {[["amount", "By amount"], ["count", "By count"]].map(([m, l]) => (
+          <button key={m} type="button" onClick={() => setMode(m)}
+            className={`rounded-md px-3 py-1.5 ${mode === m ? "bg-slate-800 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{l}</button>
+        ))}
+      </div>
+      <p className="w-full text-xs text-slate-400">
+        Other view: {byAmt ? `${k.denial_rate_count_pct}% of claims have any denial` : `${k.denial_rate_amount_pct}% of the money is denied`}.
+      </p>
     </div>
   );
 }

@@ -644,6 +644,9 @@ def denials_report(
     total_denial_amount = sum(float(r["denied"]) for r in denied)
     # Denial rate = claims with an unpaid balance after RA / all claims (one row per claim)
     denial_rate = round(len(denied) / len(claims) * 100, 2) if claims else 0
+    # Same rule as the Dashboard: denied AED / net AED of the same claims
+    total_net = sum(float(r["net"]) for r in claims)
+    denial_rate_amount = round(total_denial_amount / total_net * 100, 2) if total_net > 0.005 else 0
 
     monthly_trend = [{"month": m, "amount": _r2(g["denied"]), "count": g["n"]}
                      for m, g in sorted(_group(denied, lambda r: r["enc_m"] or "Unknown").items())]
@@ -669,7 +672,11 @@ def denials_report(
         "kpis": {
             "total_denial_amount": _r2(total_denial_amount),
             "denied_claims": len(denied),
-            "denial_rate_pct": denial_rate,
+            "denial_rate_pct": denial_rate_amount,         # headline: by amount (matches Dashboard)
+            "denial_rate_amount_pct": denial_rate_amount,
+            "denial_rate_count_pct": denial_rate,          # claims with any unpaid balance / all claims
+            "claim_count": len(claims),
+            "total_net_amount": _r2(total_net),
         },
         "monthly_trend": monthly_trend,
         "by_code": by_code,
