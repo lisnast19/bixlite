@@ -12,7 +12,7 @@ const TYPES = {
   clinician_tests: "Clinician: tests per visit",
   clinician_unspec: "Clinician: unspecified diagnosis",
   denial_above_usual: "Denial code above usual (month)",
-  denial_spike: "Denial rate (monthly)",
+  denial_spike: "First-RA denial % (last 30 days)",
   payment_rate: "Payment rate",
   overdue: "Overdue (SN 45 days)",
   submission_gap: "Submissions stopped",
@@ -212,7 +212,7 @@ function FacilityDenialPanel({ a, onClose }) {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } finally { setBusy(false); }
   };
-  const mon = new Date(a.month + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" });
+  const mon = a.month_label || new Date(a.month.slice(0, 7) + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short", year: "numeric" });
   const stageCls = { "Final": "text-denied", "Resubmission awaiting RA": "text-pending", "Still in window": "text-ghaf-600" };
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-ink/30" onClick={onClose}>
@@ -220,7 +220,7 @@ function FacilityDenialPanel({ a, onClose }) {
         <div className="flex items-start justify-between gap-3">
           <div>
             <p className="gh-eyebrow">Denial rate above 10% · {a.facility_name}</p>
-            <h2 className="font-display text-lg font-semibold text-ink">{a.rate_pct}% <span className="text-sm font-normal text-slate-500">{mon} encounters, settled</span></h2>
+            <h2 className="font-display text-lg font-semibold text-ink">{a.rate_pct}% <span className="text-sm font-normal text-slate-500">{mon} encounters (3 months ending 3 months ago)</span></h2>
           </div>
           <div className="flex gap-1.5">
             <button className="gh-btn-secondary gh-btn-sm" disabled={busy || !d} onClick={excel}>{busy ? "Preparing…" : "Excel"}</button>
@@ -474,7 +474,7 @@ function AlertRow({ a, onWhy, onClin }) {
   );
 }
 
-// facilities whose final denial rate (after resubmissions, latest settled encounter month) is above 10%
+// facilities whose denied amount / remitted amount (after resubmissions, 3 treatment months ending 3 months ago) is above 10%
 function DenialRateCards({ items, onPick }) {
   const list = items.filter((a) => a.type === "denial_rate_10").sort((a, b) => b.rate_pct - a.rate_pct);
   if (!list.length) return null;
@@ -483,7 +483,7 @@ function DenialRateCards({ items, onPick }) {
     <section className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-display text-base font-bold text-ink">{list.length} facilit{list.length === 1 ? "y" : "ies"} above 10% denial</h2>
-        <p className="text-xs text-slate-500">Final denial rate after resubmissions, latest settled encounter month</p>
+        <p className="text-xs text-slate-500">Denied amount ÷ remitted amount after resubmissions, 3 treatment months ending 3 months ago</p>
       </div>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         {list.map((a) => (
@@ -491,7 +491,7 @@ function DenialRateCards({ items, onPick }) {
             className={`gh-card relative overflow-hidden p-4 text-left transition hover:shadow-md ${a.rate_pct > 15 ? "border-l-4 border-l-denied" : "border-l-4 border-l-pending"}`}>
             <p className="truncate text-sm font-semibold text-ink">{a.facility_name}</p>
             <p className={`mt-1 font-display text-3xl font-bold tabular-nums ${a.rate_pct > 15 ? "text-denied" : "text-pending"}`}>{a.rate_pct}%</p>
-            <p className="text-xs text-slate-500">final denial · {mon(a.month)}</p>
+            <p className="text-xs text-slate-500">denial · {a.month_label || mon(a.month)}</p>
             {a.detail && <p className="mt-2 line-clamp-3 text-xs text-slate-600">{a.detail}</p>}
             <p className="mt-2 text-xs font-semibold text-ghaf-700">Show this facility's alerts →</p>
           </button>
@@ -558,7 +558,7 @@ export default function Alerts() {
           <p className="gh-eyebrow">Overview</p>
           <h1 className="gh-h1">Facility alerts</h1>
           <p className="mt-1 max-w-3xl text-sm text-slate-500">
-            What needs action at each facility: denial spikes to resubmit within 21 days, final denial above 10%,
+            What needs action at each facility: denial spikes to resubmit within 21 days, denial above 10% (3 months ending 3 months ago),
             clinician denial patterns, overdue RAs and missed submissions, with who should act. Checked hourly
             against each facility's own usual levels and DHA SN 03/2019.
           </p>
@@ -661,7 +661,7 @@ export default function Alerts() {
                       <tr>
                         <th className="py-2 pr-3">Facility</th><th className="py-2 pr-3">Submits (first submissions)</th>
                         <th className="py-2 pr-3">Alert if no new claims</th><th className="py-2 pr-3">Last month's services by now</th>
-                        <th className="py-2 pr-3">First-RA denial, last 30 days (usual → alert)</th><th className="py-2 pr-3" title="Unpaid after resubmissions, latest settled encounter month; limit 10%">Final denial (settled month)</th><th className="py-2 pr-3">RA ≤ 45 days (usual → alert)</th>
+                        <th className="py-2 pr-3">First-RA denial, last 30 days (usual → alert)</th><th className="py-2 pr-3" title="Denied amount ÷ remitted amount after resubmissions, 3 treatment months ending 3 months ago; limit 10%">Denial (3 months)</th><th className="py-2 pr-3">RA ≤ 45 days (usual → alert)</th>
                         <th className="py-2 pr-3">Paid at 1st RA (usual → alert)</th><th className="py-2">No RA &gt; 45 d</th>
                       </tr>
                     </thead>
@@ -677,7 +677,7 @@ export default function Alerts() {
                           <td className="py-2 pr-3">{b.denial_rate_baseline != null ? `${pct(b.denial_rate_baseline)} → ${pct(b.denial_rate_threshold)} (now ${pct(b.denial_rate_last30)})` : "—"}</td>
                           <td className="py-2 pr-3">{b.final_denial_pct != null ? <span>
                             <b className={`tabular-nums ${b.final_denial_pct > 10 ? "text-denied" : "text-ink"}`}>{pct(b.final_denial_pct)}</b>
-                            <span className="text-slate-500"> {new Date(b.final_denial_month + "-01T00:00:00").toLocaleDateString("en-GB", { month: "short" })}</span></span> : "—"}</td>
+                            <span className="text-slate-500"> {b.final_denial_label || ""}</span></span> : "—"}</td>
                           <td className="py-2 pr-3">{b.ra45_baseline != null ? `${pct(b.ra45_baseline)} → ${pct(b.ra45_threshold)} (${b.ra45_latest_month}: ${pct(b.ra45_latest)})` : "—"}</td>
                           <td className="py-2 pr-3">{b.paid_pct_baseline != null ? `${pct(b.paid_pct_baseline)} → ${pct(b.paid_pct_threshold)} (now ${pct(b.paid_pct_latest)})` : "—"}</td>
                           <td className="py-2">{b.overdue_claims != null ? `${fmt(b.overdue_claims)} · AED ${fmt(b.overdue_amount)}` : "—"}</td>

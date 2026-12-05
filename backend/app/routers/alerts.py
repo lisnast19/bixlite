@@ -175,8 +175,9 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                          denial_rate_last30=round(cur, 1))
         if cur > thr:
             add(fid, "denial_spike", "high" if cur > thr + 5 else "medium",
-                f"Denial rate {cur:.1f}% in the last 30 days",
-                f"Usual {mean:.1f}% (previous 3 months); alert above {thr:.1f}%.",
+                f"First-RA denial {cur:.1f}% of remitted in the last 30 days",
+                f"Denied amount on each claim's first RA / its remitted net. Usual {mean:.1f}% (previous months); "
+                f"alert above {thr:.1f}%.",
                 "/denial-trends", round(cur, 1), round(thr, 1))
 
     # ---- 1b. Early warning: denial code spike per receiver (TPA) x code, week by week ---------
@@ -754,13 +755,14 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                               facts=facts_for(fid, clin, agg[(fid, clin)]["pay"]),
                               insight=insight_for(kind, fid, clin, d, agg[(fid, clin)]["pay"], agg[(fid, clin)]))
 
-    # ---- 1g. Final denial rate above 10% (the Dashboard's measure) ----------------------------------
-    # per claim (latest submission, amount = ORIGINAL submission net, Claim Cycle V2): denied = net not paid after ALL RAs, resubmission recoveries included,
-    # / net of remitted claims, by encounter month. Judged per facility on its latest SETTLED encounter month:
-    # >= 95% of claims remitted and <= 20% of the unpaid amount still in progress (a resubmission awaiting its
-    # RA, or no resubmission yet but still inside the 21-day window, SN 3.8.1). ~11-17% stays "awaiting a
-    # resubmission RA" even 6+ months on (payer never answers), so 0% is never reached.
-    d0g, d1g = _month_start(today, 11), _month_start(today, 1)
+    # ---- 1g. Denial rate above 10% (the Dashboard's measure) -------------------------------------
+    # Shared claim-cycle calculation (services/claim_cycle.py): denied = Final Rejection + Resub Rejected after all
+    # RAs / net of remitted claims (denied AMOUNT / remitted AMOUNT), month = ORIGINAL treatment date. Judged on the
+    # 3 treatment months ending 3 months ago, combined (on 6 Dec: Jul-Sep), so payers have had time to answer and
+    # resubmissions to close — user rule 6 Dec 2026, replacing "latest settled month". Money still in
+    # progress (resubmission awaiting its RA / inside the 21-day window) is shown alongside, not counted as denied.
+    d0g, d1g = _month_start(today, 11), _month_start(today)
+    win_m = [_month_start(today, k).strftime("%Y-%m") for k in (5, 4, 3)]   # e.g. on 6 Dec: Jul, Aug, Sep
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     fr = db.execute(text("""
@@ -779,55 +781,40 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
     from collections import defaultdict as _dd4
     fm = _dd4(lambda: {"n": 0, "rn": 0, "rnet": 0.0, "den": 0.0, "dn": 0, "pend": 0.0, "pay": _dd4(float)})
     for r in fr:
-        x = fm[(r.facility_id, r.m)]
-        x["n"] += r.n; x["rn"] += r.rn; x["rnet"] += float(r.rnet); x["den"] += float(r.den); x["dn"] += r.dn
-        x["pend"] += float(r.pend); x["pay"][r.rec] += float(r.den)
+        for key in ((r.facility_id, r.m), (r.facility_id, "W") if r.m in win_m else None):
+            if key is None: continue
+            x = fm[key]
+            x["n"] += r.n; x["rn"] += r.rn; x["rnet"] += float(r.rnet); x["den"] += float(r.den); x["dn"] += r.dn
+            x["pend"] += float(r.pend); x["pay"][r.rec] += float(r.den)
     rate_of = lambda x: 100 * x["den"] / x["rnet"] if x and x["rnet"] else None
-    settled = lambda x: x and x["n"] and x["rn"] / x["n"] >= 0.95 and (x["den"] + x["pend"] <= 0 or x["pend"] / (x["den"] + x["pend"]) <= 0.20)
-    all_m = []
-    mm = d0g
-    while mm < d1g:
-        all_m.append(mm.strftime("%Y-%m")); mm = date(mm.year + (mm.month == 12), mm.month % 12 + 1, 1)
-    pick, early = {}, {}
-    for fid in ids:
-        sm = [m for m in all_m if settled(fm.get((fid, m)))]
-        if sm:
-            pick[fid] = sm
-        # early warning: most recent month with at least half the claims remitted, after the settled one
-        for m in reversed(all_m):
-            x = fm.get((fid, m))
-            if x and x["n"] and x["rn"] / x["n"] >= 0.5:
-                if not sm or m > sm[-1]:
-                    early[fid] = m
-                break
-    # main unpaid denial codes per facility and encounter month (latest RA per activity)
+    # main unpaid denial codes per facility over the 3-month window (latest RA per activity)
     dc = _dd4(lambda: _dd4(float))
     for r in db.execute(text("""
-        WITH c AS (SELECT DISTINCT facility_id, claim_id, to_char(encounter_start, 'YYYY-MM') m FROM claims
+        WITH c AS (SELECT DISTINCT facility_id, claim_id FROM claims
                    WHERE resubmission_key = '' AND encounter_start >= :d0 AND encounter_start < :d1
                      AND facility_id = ANY(:ids)),
-        l AS (SELECT DISTINCT ON (r.facility_id, r.claim_id, ad.activity_id) r.facility_id, c.m, ad.denial_code,
+        l AS (SELECT DISTINCT ON (r.facility_id, r.claim_id, ad.activity_id) r.facility_id, ad.denial_code,
                      greatest(coalesce(ad.net, 0) - coalesce(ad.paid_amount, 0), 0) amt
               FROM remittances r JOIN c USING (facility_id, claim_id)
               JOIN remittance_activity_details ad ON ad.remittance_id_fk = r.id
               ORDER BY r.facility_id, r.claim_id, ad.activity_id, r.remittance_date DESC, r.id DESC)
-        SELECT facility_id, m, denial_code, sum(amt) amt FROM l WHERE coalesce(denial_code, '') <> '' AND amt > 0.01
-        GROUP BY 1, 2, 3
-    """), {"d0": d0g, "d1": d1g, "ids": ids}):
-        dc[(r.facility_id, r.m)][r.denial_code] += float(r.amt)
+        SELECT facility_id, denial_code, sum(amt) amt FROM l WHERE coalesce(denial_code, '') <> '' AND amt > 0.01
+        GROUP BY 1, 2
+    """), {"d0": _month_start(today, 5), "d1": _month_start(today, 2), "ids": ids}):
+        dc[r.facility_id][r.denial_code] += float(r.amt)
     mlab = lambda m: date(int(m[:4]), int(m[5:]), 1).strftime("%b %Y")
-    for fid, sm in pick.items():          # settled final rate for the baselines table, every facility
-        r_ = rate_of(fm[(fid, sm[-1])])
-        if r_ is not None:
-            base[fid].update(final_denial_pct=round(r_, 1), final_denial_month=sm[-1])
-    for fid, sm in pick.items():
-        ks = sm[-1]; x = fm[(fid, ks)]; rate = rate_of(x)
-        if rate is None or x["rnet"] < 20000 or rate < 10:
+    wlab = f"{mlab(win_m[0])[:3]}–{mlab(win_m[-1])}"
+    wkey = f"{win_m[0]}:{win_m[-1]}"
+    for fid in ids:
+        x = fm.get((fid, "W")); rate = rate_of(x)
+        if rate is None:
             continue
-        trend = [(m, rate_of(fm.get((fid, m)))) for m in sm[-3:]]
-        eo = early.get(fid); xo = fm.get((fid, eo)) if eo else None; open_rate = rate_of(xo)
-        open_pend = round(100 * xo["pend"] / (xo["den"] + xo["pend"])) if xo and xo["den"] + xo["pend"] else None
-        cd = dc[(fid, ks)]; codes = sorted(cd.items(), key=lambda kv: -kv[1])[:2]; ctot = sum(cd.values()) or 1
+        base[fid].update(final_denial_pct=round(rate, 1), final_denial_month=wkey, final_denial_label=wlab)
+        if x["rnet"] < 20000 or rate < 10:
+            continue
+        trend = [(m, rate_of(fm.get((fid, m)))) for m in win_m]
+        pend_pct = round(100 * x["pend"] / (x["den"] + x["pend"])) if x["den"] + x["pend"] else 0
+        cd = dc[fid]; codes = sorted(cd.items(), key=lambda kv: -kv[1])[:2]; ctot = sum(cd.values()) or 1
         tp = max(x["pay"], key=x["pay"].get) if x["pay"] else None
         tp_share = x["pay"][tp] / x["den"] if tp and x["den"] else 0
         fam = (codes[0][0] or "")[:4].upper() if codes else ""
@@ -836,26 +823,23 @@ def _compute(db: Session, today: date) -> dict:  # today can be set in the past 
                "Clinic admin / billing" if fam in ("CLAI", "PRCE", "DUPL", "TIME") else "Review the denial codes")
         if tp_share >= 0.6:
             act += f"; mostly one payer ({_pn3(tp) or tp})"
-        ml = mlab(ks)
         tr = " · ".join(f"{mlab(m)[:3]} {v:.1f}%" for m, v in trend if v is not None)
         add(fid, "denial_rate_10", "high" if rate > 15 else "medium",
-            f"Denial rate {rate:.1f}% for {ml} encounters (settled) — above the 10% limit",
+            f"Denial rate {rate:.1f}% for {wlab} encounters — above the 10% limit",
             f"AED {x['den']:,.0f} denied of AED {x['rnet']:,.0f} remitted, after resubmissions ({x['dn']:,} claims; "
-            f"{round(100 * x['rn'] / x['n'])}% of claims remitted, {round(100 * x['pend'] / (x['den'] + x['pend'])) if x['den'] + x['pend'] else 0}% "
-            f"of the unpaid amount still in progress). Settled months: {tr}."
-            + (f" Early warning: {mlab(eo)[:3]} so far {open_rate:.1f}% ({open_pend}% still in progress)."
-               if open_rate is not None else ""),
+            f"{round(100 * x['rn'] / x['n'])}% of claims remitted, AED {x['pend']:,.0f} ({pend_pct}% of the unpaid amount) "
+            f"still in progress). By month: {tr}.",
             "/denial-trends", round(rate, 1), 10)
         alerts[-1].update(
-            code=codes[0][0] if codes else None, month=ks, rate_pct=round(rate, 1),
+            code=codes[0][0] if codes else None, month=wkey, month_label=wlab, rate_pct=round(rate, 1),
             trend=[{"month": m, "pct": round(v, 1) if v is not None else None} for m, v in trend],
-            open_month=eo, open_pct=round(open_rate, 1) if open_rate is not None else None, open_pending_pct=open_pend,
+            pending_pct=pend_pct,
             top_codes=[{"code": k, "share_pct": round(100 * v / ctot)} for k, v in codes],
             top_payer=tp, top_payer_share_pct=round(100 * tp_share),
             insight={"cause": "habit" if fam in ("MNEC", "CODE") else "payer" if tp_share >= 0.6 else "unclear",
                      "label": " · ".join(f"{k} {round(100 * v / ctot)}%" for k, v in codes) or "Denials",
-                     "evidence": [{"v": f"{rate:.1f}%", "l": f"{ml} encounters, settled"}, {"v": tr, "l": "settled months"}]
-                     + ([{"v": f"{open_rate:.1f}%", "l": f"{mlab(eo)[:3]} so far ({open_pend}% in progress)"}] if open_rate is not None else []),
+                     "evidence": [{"v": f"{rate:.1f}%", "l": f"{wlab} encounters"}, {"v": tr, "l": "by month"},
+                                  {"v": f"{pend_pct}%", "l": "of unpaid still in progress"}],
                      "act": act})
 
     # ---- 2. Payment rate + overdue (SN 3.9.1: RA within 45 days; 3.9.4: emergency within 7) --
@@ -1289,8 +1273,10 @@ def clinician_lines_xlsx(facility_id: int, clinician: str, kind: str,
 
 # ---- facility denial panel: where the unpaid amount of one encounter month sits ----------------------
 def _facility_denial_lines(db, facility_id: int, month: str):
-    y, m = map(int, month.split("-"))
-    d0, d1 = date(y, m, 1), date(y + (m == 12), m % 12 + 1, 1)
+    """month = 'YYYY-MM' or a range 'YYYY-MM:YYYY-MM' (the 10% alert's 3-month window)."""
+    a_, b_ = (month.split(":") + [month])[:2]
+    y, m = map(int, a_.split("-")); d0 = date(y, m, 1)
+    y, m = map(int, b_.split("-")); d1 = date(y + (m == 12), m % 12 + 1, 1)
     return db.execute(text("""
         WITH c AS (
           SELECT DISTINCT ON (facility_id, claim_id) id, facility_id, claim_id, encounter_start::date enc, clinician_id,
@@ -1332,7 +1318,7 @@ def _who(code):
 
 
 @router.get("/facility-denials")
-def facility_denials(facility_id: int, month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+def facility_denials(facility_id: int, month: str = Query(..., pattern=r"^\d{4}-\d{2}(:\d{4}-\d{2})?$"),
                      db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Where one encounter month's unpaid amount sits: by code, payer, clinician, service; lines with stage."""
     _clin_scope(user, facility_id)
@@ -1378,7 +1364,7 @@ def facility_denials(facility_id: int, month: str = Query(..., pattern=r"^\d{4}-
 
 
 @router.get("/facility-denials.xlsx")
-def facility_denials_xlsx(facility_id: int, month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+def facility_denials_xlsx(facility_id: int, month: str = Query(..., pattern=r"^\d{4}-\d{2}(:\d{4}-\d{2})?$"),
                           db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     import io
     from fastapi.responses import StreamingResponse
@@ -1387,7 +1373,7 @@ def facility_denials_xlsx(facility_id: int, month: str = Query(..., pattern=r"^\
     _clin_scope(user, facility_id)
     rows = _facility_denial_lines(db, facility_id, month)
     today = date.today()
-    wb = Workbook(); ws = wb.active; ws.title = f"Unpaid {month}"
+    wb = Workbook(); ws = wb.active; ws.title = f"Unpaid {month}".replace(":", " to ")[:31]
     ws.append(["Claim ID", "Encounter", "Service", "Principal Dx", "Clinician", "Payer", "Denial code", "Unpaid AED",
                "Stage", "Resubmit by", "Who acts", "TPA remark"])
     for c in ws[1]:
@@ -1401,4 +1387,4 @@ def facility_denials_xlsx(facility_id: int, month: str = Query(..., pattern=r"^\
     ws.freeze_panes = "B2"; ws.auto_filter.ref = ws.dimensions
     buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                             headers={"Content-Disposition": f'attachment; filename="facility_{facility_id}_unpaid_{month}.xlsx"'})
+                             headers={"Content-Disposition": f'attachment; filename="facility_{facility_id}_unpaid_{month.replace(':', '_to_')}.xlsx"'})
