@@ -9,6 +9,7 @@ Two responsibilities:
      charts, AR aging, denials) rendered inside the React
      "Analytics & Financial Insights" tab via <iframe>.
 """
+import functools
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -349,6 +350,7 @@ ra AS (   -- every RA row (RA file ids are reused across a claim's RAs)
 cc AS (
   SELECT cl.id, ca.facility_id, ca.claim_id, ca.net, to_char(cl.submission_date, 'YYYY-MM') sub_m,
          to_char(ca.enc0, 'YYYY-MM') enc_m, cl.payer_name, cl.receiver_name, cl.clinician_name, cl.department,
+         cl.payer_id, cl.receiver_id, cl.clinician_id,
          ca.remitted, least(greatest(ca.paid, 0), ca.net) paid, ca.dcode, ca.ddesc, ca.denied, ca.in_progress
   FROM ca JOIN claims cl ON cl.id = ca.lid WHERE {where})
 """
@@ -381,7 +383,7 @@ ap AS (
   FROM ra JOIN remittance_activity_details ad ON ad.remittance_id_fk = ra.id
   GROUP BY 1, 2, 3),
 l AS (
-  SELECT cc.id cid, cc.paid cpaid, cc.denied cden, ca.activity_code code, ca.activity_description descr,
+  SELECT cc.id cid, cc.net cnet, cc.paid cpaid, cc.denied cden, ca.activity_code code, ca.activity_description descr,
          coalesce(ca.net, 0) net,
          greatest(coalesce(ca.net, 0) - coalesce(ap.paid, 0), 0) un,
          least(greatest(coalesce(ap.paid, 0), 0), greatest(coalesce(ca.net, 0), 0)) pr,
@@ -391,7 +393,10 @@ l AS (
 w AS (
   SELECT l.*, sum(un) OVER k su, sum(pr) OVER k sp, sum(greatest(net, 0)) OVER k sn, count(*) OVER k n
   FROM l WINDOW k AS (PARTITION BY cid))
-SELECT code, descr, net, dcode, ddesc,
+SELECT code, descr,
+       -- claimed per line scaled so a claim's lines add up to its claim-cycle net (original submission's net)
+       CASE WHEN sn > 0.005 THEN greatest(net, 0) * cnet / sn ELSE cnet / n END net,
+       dcode, ddesc,
        CASE WHEN cden = 0 THEN 0 WHEN su > 0.005 THEN un * cden / su
             WHEN sn > 0.005 THEN greatest(net, 0) * cden / sn ELSE cden / n END denied,
        CASE WHEN cpaid = 0 THEN 0 WHEN sp > 0.005 THEN pr * cpaid / sp
@@ -414,10 +419,51 @@ def _cycle_rows(db: Session, f: AnalyticsFilters, kind: str):
     from ..services import claim_cycle
     claim_cycle.ensure(db)
     rows = db.execute(text(sql), params).mappings().all()
+    if kind == "claims":
+        rows = _label(rows)
     _CYCLE_CACHE[key] = (time.time(), rows)
     if len(_CYCLE_CACHE) > 60:
         _CYCLE_CACHE.pop(min(_CYCLE_CACHE, key=lambda k: _CYCLE_CACHE[k][0]))
     return rows
+
+
+@functools.lru_cache(maxsize=1)
+def _clinician_directory():
+    """Clinician licence -> (name, specialty) from the eClaimLink clinician list kept with the report scripts."""
+    import csv
+    from ..services.resub_worklist import asset_path, norm_licence
+    out = {}
+    for fn in ("eclaimlink_clinicians.csv", "clinician_names.csv"):
+        try:
+            with open(asset_path(fn), newline="") as fh:
+                for r in csv.DictReader(fh):
+                    k = norm_licence(r.get("license") or "")
+                    old = out.get(k, ("", ""))
+                    out[k] = ((r.get("name") or "").strip() or old[0], (r.get("specialty") or "").strip() or old[1])
+        except OSError:
+            pass
+    return out
+
+
+def _label(rows):
+    """Payer / receiver / clinician names and department for grouping. The claim's own name fields are empty on ~98%
+    of claims (only the IDs come in the XML), so fall back to the eClaimLink payer list and clinician list, then the ID.
+    Department falls back to the clinician's specialty."""
+    from ..services.payer_names import payer_name
+    from ..services.resub_worklist import norm_licence
+    docs = _clinician_directory()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["payer_name"] = payer_name(d.get("payer_id"), d.get("payer_name")) or d.get("payer_id") or None
+        d["receiver_name"] = payer_name(d.get("receiver_id"), d.get("receiver_name")) or d.get("receiver_id") or None
+        doc = docs.get(norm_licence(d.get("clinician_id") or ""), ("", ""))
+        cid = d.get("clinician_id")
+        nm = d.get("clinician_name") or doc[0]
+        d["clinician_name"] = (f"{nm} ({cid})" if nm and cid else nm or cid) or None
+        d["department"] = d.get("department") or doc[1] or None
+        out.append(d)
+    return out
 
 
 def _group(rows, keyfn):
