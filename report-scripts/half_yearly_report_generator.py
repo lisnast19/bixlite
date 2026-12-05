@@ -744,7 +744,9 @@ def top_denial_code(monthly, codes):
     if not tot: return None
     code = max(tot, key=tot.get)
     ran = sum(float(m.ra_net) for m in monthly if m.month_dt in keep)
-    return code, pct(tot[code], ran), pct(tot[code], sum(tot.values())), tot[code]
+    # % of denials = share of the period's total Denied (Final Rejection + Resub Rejected), same as the Denied KPI
+    den = sum(float(m.final_rejection) + float(m.resub_rejected) for m in monthly if m.month_dt in keep)
+    return code, pct(tot[code], ran), pct(tot[code], den or sum(tot.values())), tot[code]
 
 def chart_month_rates(monthly):
     """Per treatment month: Paid % and Denied % of RA Net (lines)."""
