@@ -31,11 +31,12 @@ function getToken() {
 }
 
 // ── Sub-components ────────────────────────────────────────────────────────────
-function KpiCard({ label, value, color = "text-slate-900" }) {
+function KpiCard({ label, value, color = "text-slate-900", sub = null }) {
   return (
     <div className="rounded-xl bg-white p-4 shadow-sm border border-slate-100">
       <p className="text-xs font-medium text-slate-500 uppercase tracking-wide">{label}</p>
       <p className={`mt-1 text-xl font-bold ${color}`}>{value}</p>
+      {sub && <p className="mt-0.5 text-xs text-slate-500">{sub}</p>}
     </div>
   );
 }
@@ -258,8 +259,10 @@ export default function RemittancePortal() {
         {summary && (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             <KpiCard label="Claims" value={fmtNum(summary.claim_count)} />
-            <KpiCard label="Total Paid" value={currency(summary.total_paid)} color="text-emerald-600" />
-            <KpiCard label="Total Denied" value={currency(summary.total_denied)} color="text-red-600" />
+            <KpiCard label="Total Paid" value={currency(summary.total_paid)} color="text-emerald-600"
+              sub={summary.total_remitted ? `${(100 * summary.total_paid / summary.total_remitted).toFixed(1)}% of remitted` : null} />
+            <KpiCard label="Total Denied" value={currency(summary.total_denied)} color="text-red-600"
+              sub={summary.total_remitted ? `${(100 * summary.total_denied / summary.total_remitted).toFixed(1)}% of remitted · ${currency(summary.total_in_progress || 0)} still in progress` : null} />
             <KpiCard label="Patient Share" value={currency(summary.total_patient_share)} color="text-amber-600" />
             <KpiCard label="Discount" value={currency(summary.total_discount)} color="text-slate-600" />
           </div>

@@ -197,37 +197,36 @@ def remittance_activity(
 
     rows = q.offset((page - 1) * page_size).limit(page_size).all()
 
-    # Summary KPIs on the claim-cycle definition used by the portal dashboard: one row per claim (latest
-    # submission), RA rows de-duplicated on (facility, claim, RA file, net, paid, denied), paid = sum of payments
-    # capped at net, denied = net - paid. The claim set is the claims with an RA in the filter window (RA file date,
-    # like the table) or, with date_basis=encounter, the claims whose encounter falls in the window (as the dashboard).
+    # Summary KPIs from the shared claim-cycle calculation (services/claim_cycle.py, claim_outcome), so Paid and
+    # Denied match the portal dashboard and the app Dashboard: claim amount = original (or corrected) net, paid =
+    # all RA payments capped at net, denied = Final Rejection + Resub Rejected (money still in the 21-day window
+    # or awaiting a resubmission RA is not denied yet). The claim set is the claims with an RA in the filter window
+    # (RA file date, like the table) or, with date_basis=encounter, remitted claims treated in the window.
     kpi_params = {"fids": fac_ids, "d0": df, "d1": dt, "payer": payer_id, "st": claim_status}
     enc = date_basis == "encounter"
+    from ..services import claim_cycle as _cc
+    _cc.ensure(db)
     kpi = db.execute(_text(f"""
-        WITH c AS (
-          SELECT DISTINCT ON (facility_id, claim_id) facility_id, claim_id, coalesce(net_amount, 0) net
-          FROM claims WHERE facility_id = ANY(:fids)
-            AND (CAST(:payer AS text) IS NULL OR payer_id = :payer)
-            {"AND (CAST(:d0 AS date) IS NULL OR encounter_start >= :d0) AND (CAST(:d1 AS date) IS NULL OR encounter_start < CAST(:d1 AS date) + 1)" if enc else ""}
-          ORDER BY facility_id, claim_id, submission_date DESC NULLS LAST, id DESC),
+        WITH o AS (
+          SELECT o.facility_id, o.claim_id, o.net, least(greatest(o.paid, 0), o.net) paid, o.denied, o.in_progress
+          FROM claim_outcome(current_date) o JOIN claims cl ON cl.id = o.lid
+          WHERE o.facility_id = ANY(:fids) AND o.remitted
+            AND (CAST(:payer AS text) IS NULL OR cl.payer_id = :payer)
+            {"AND (CAST(:d0 AS date) IS NULL OR o.enc0 >= :d0) AND (CAST(:d1 AS date) IS NULL OR o.enc0 < CAST(:d1 AS date) + 1)" if enc else ""}),
         ra AS (
-          SELECT DISTINCT ON (r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount)
-                 r.facility_id, r.claim_id, coalesce(r.paid_amount, 0) paid,
-                 coalesce(r.patient_share_total, 0) ps, coalesce(r.discount_amount, 0) disc,
+          SELECT r.facility_id, r.claim_id, coalesce(r.patient_share_total, 0) ps, coalesce(r.discount_amount, 0) disc,
                  x.submission_date ra_date, r.claim_status_ra st
-          FROM remittances r JOIN c USING (facility_id, claim_id)
-          LEFT JOIN raw_xml_store x ON x.id = r.raw_xml_id
-          ORDER BY r.facility_id, r.claim_id, r.ra_file_id, r.net_amount, r.paid_amount, r.denial_amount, r.id DESC),
+          FROM remittances r JOIN o USING (facility_id, claim_id)
+          LEFT JOIN raw_xml_store x ON x.id = r.raw_xml_id),
         p AS (
-          SELECT facility_id, claim_id, sum(paid) paid, sum(ps) ps, sum(disc) disc,
+          SELECT facility_id, claim_id, sum(ps) ps, sum(disc) disc,
                  bool_or({"TRUE" if enc else "(CAST(:d0 AS date) IS NULL OR ra_date::date >= :d0) AND (CAST(:d1 AS date) IS NULL OR ra_date::date <= :d1)"}
                          AND (CAST(:st AS text) IS NULL OR st = :st)) hit
           FROM ra GROUP BY 1, 2)
-        SELECT count(*) claim_count,
-               coalesce(sum(least(greatest(p.paid, 0), c.net)), 0) total_paid,
-               coalesce(sum(c.net - least(greatest(p.paid, 0), c.net)), 0) total_denied,
+        SELECT count(*) claim_count, coalesce(sum(o.paid), 0) total_paid, coalesce(sum(o.denied), 0) total_denied,
+               coalesce(sum(o.in_progress), 0) total_in_progress, coalesce(sum(o.net), 0) total_remitted,
                coalesce(sum(p.ps), 0) total_patient_share, coalesce(sum(p.disc), 0) total_discount
-        FROM c JOIN p USING (facility_id, claim_id) WHERE p.hit
+        FROM o JOIN p USING (facility_id, claim_id) WHERE p.hit
     """), kpi_params).mappings().one()
     kpi = type("K", (), dict(kpi))
 
@@ -266,6 +265,8 @@ def remittance_activity(
             "claim_count":         int(kpi.claim_count),
             "total_paid":          float(kpi.total_paid),
             "total_denied":        float(kpi.total_denied),
+            "total_in_progress":   float(kpi.total_in_progress),
+            "total_remitted":      float(kpi.total_remitted),
             "total_patient_share": float(kpi.total_patient_share),
             "total_discount":      float(kpi.total_discount),
         },
