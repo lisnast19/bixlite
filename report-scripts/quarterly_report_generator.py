@@ -642,7 +642,7 @@ def add_section_heading(doc, num, title):
 # ── PDF builder ───────────────────────────────────────────────────────────────
 def chart_month_outcome(monthly):
     """Same pattern as the claim submission report (21 Nov 2026): stacked Paid / Denied / Outstanding bars,
-    a dot for the submitted amount, and the denial % of submitted on the right axis."""
+    a dot for the submitted amount, and the denial % of remitted (RA Net) on the right axis."""
     import io, matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -664,8 +664,9 @@ def chart_month_outcome(monthly):
     ax.tick_params(axis='y', labelsize=8, colors='#5F7579')
     ax.grid(axis='y', color='#EEF3F4', lw=0.8); ax.set_axisbelow(True)
     ax2 = ax.twinx()
-    rate = [d / s * 100 if s else 0 for d, s in zip(den, subm)]
-    ax2.plot(x, rate, '-', color='#7A1F16', lw=1.4, marker='s', ms=3, label='Denial % of submitted')
+    ran_ = [float(m.ra_net) for m in monthly]   # denial % is on the remitted amount (RA Net), never submitted
+    rate = [d / r_ * 100 if r_ else 0 for d, r_ in zip(den, ran_)]
+    ax2.plot(x, rate, '-', color='#7A1F16', lw=1.4, marker='s', ms=3, label='Denial % of remitted')
     for i, r in enumerate(rate):
         ax2.annotate(f'{r:.0f}%', (i, r), textcoords='offset points', xytext=(0, 5), ha='center', fontsize=7,
                      color='#7A1F16', bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.85))

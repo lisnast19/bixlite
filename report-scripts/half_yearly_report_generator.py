@@ -494,12 +494,12 @@ def get_breakdowns(conn, fac_id):
     rec = group(rkey, rlab)
     cli = group(lambda r: r.cn or '—', clinician_label)
     def monthly_of(keyf, labelf):
-        """label -> {month: [submitted, paid, denied, outstanding]} for the per-group month charts."""
+        """label -> {month: [submitted, paid, denied, outstanding, ra_net]} for the per-group month charts."""
         m = {}
         for r in rows:
             if not r.mon: continue
-            v = m.setdefault(labelf(keyf(r)), {}).setdefault(r.mon, [0.0, 0.0, 0.0, 0.0])
-            for i, fld in enumerate(('submitted', 'paid', 'denied', 'outstanding')):
+            v = m.setdefault(labelf(keyf(r)), {}).setdefault(r.mon, [0.0, 0.0, 0.0, 0.0, 0.0])
+            for i, fld in enumerate(('submitted', 'paid', 'denied', 'outstanding', 'ra_net')):
                 v[i] += float(getattr(r, fld) or 0)
         return m
     return rec, cli, monthly_of(rkey, rlab), monthly_of(lambda r: r.cn or '—', clinician_label)
@@ -594,8 +594,8 @@ def quadrant_takeaway(rows, kind):
 
 TOP_GROUPS = 10   # receivers / clinicians shown in the month heat map (largest by submitted)
 def chart_group_heatmap(rows, series, kind):
-    """ONE chart per section: denial % of submitted by treatment month for the largest receivers / clinicians,
-    as a heat map (cell = denial %, shaded; submitted amount below). 'All' row on top for reference."""
+    """ONE chart per section: denial % of remitted (RA Net) by treatment month for the largest receivers / clinicians,
+    as a heat map (cell = denial %, shaded; remitted amount below). 'All' row on top for reference."""
     import io, matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -606,10 +606,10 @@ def chart_group_heatmap(rows, series, kind):
     if not months or not groups: return None
     def cell(g, m):
         v = series[g].get(m)
-        return (v[2] / v[0] * 100 if v and v[0] else None), (v[0] if v else 0.0)
-    tot = {m: [sum(series[g].get(m, [0, 0, 0, 0])[i] for g in series) for i in range(4)] for m in months}
+        return (v[2] / v[4] * 100 if v and v[4] else None), (v[4] if v else 0.0)
+    tot = {m: [sum(series[g].get(m, [0, 0, 0, 0, 0])[i] for g in series) for i in range(5)] for m in months}
     labels = ['All ' + kind] + [g if len(g) <= 38 else g[:36] + '…' for g in groups]
-    data = [[(tot[m][2] / tot[m][0] * 100 if tot[m][0] else None, tot[m][0]) for m in months]] + \
+    data = [[(tot[m][2] / tot[m][4] * 100 if tot[m][4] else None, tot[m][4]) for m in months]] + \
            [[cell(g, m) for m in months] for g in groups]
     vals = [[c[0] if c[0] is not None else float('nan') for c in row] for row in data]
     cmap = LinearSegmentedColormap.from_list('den', ['#E8F4F1', '#F6E7B8', '#E8A33D', '#C0392B'])
@@ -674,7 +674,7 @@ def add_section_heading(doc, num, title):
 # ── PDF builder ───────────────────────────────────────────────────────────────
 def chart_month_outcome(monthly):
     """Same pattern as the claim submission report (21 Nov 2026): stacked Paid / Denied / Outstanding bars,
-    a dot for the submitted amount, and the denial % of submitted on the right axis."""
+    a dot for the submitted amount, and the denial % of remitted (RA Net) on the right axis."""
     import io, matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -696,8 +696,9 @@ def chart_month_outcome(monthly):
     ax.tick_params(axis='y', labelsize=8, colors='#5F7579')
     ax.grid(axis='y', color='#EEF3F4', lw=0.8); ax.set_axisbelow(True)
     ax2 = ax.twinx()
-    rate = [d / s * 100 if s else 0 for d, s in zip(den, subm)]
-    ax2.plot(x, rate, '-', color='#7A1F16', lw=1.4, marker='s', ms=3, label='Denial % of submitted')
+    ran_ = [float(m.ra_net) for m in monthly]   # denial % is on the remitted amount (RA Net), never submitted
+    rate = [d / r_ * 100 if r_ else 0 for d, r_ in zip(den, ran_)]
+    ax2.plot(x, rate, '-', color='#7A1F16', lw=1.4, marker='s', ms=3, label='Denial % of remitted')
     for i, r in enumerate(rate):
         ax2.annotate(f'{r:.0f}%', (i, r), textcoords='offset points', xytext=(0, 5), ha='center', fontsize=7,
                      color='#7A1F16', bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.85))
@@ -986,7 +987,7 @@ def _build_pdf_once(fcode, fname, summ, monthly, out_path, codes=None, brk=None,
             if hm:
                 story.append(Sp(0.4*cm)); story.append(hm)
                 story.append(P(group_takeaway(rows, ser, 'receiver' if num == 3 else 'clinician'), 'takeaway'))
-                story.append(P('Each cell: denial % of submitted for that treatment month (bold) and the submitted amount '
+                story.append(P('Each cell: denial % of remitted (RA Net) for that treatment month (bold) and the remitted amount '
                                '(AED). Shading runs from pale (0%) to red (30% or more). Recent months are still in the '
                                'RA and resubmission cycle.', 'small'))
 
