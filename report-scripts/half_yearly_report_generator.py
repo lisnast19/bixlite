@@ -733,9 +733,10 @@ def typical_denial(monthly):
             [m.month_dt for m in keep])
 
 def top_denial_code(monthly, codes):
-    """Largest denial code by denied amount over the typical-rate months.
-    codes: rows (month_dt, code, amt). Returns (code, % of RA Net, % of denied, amount) or None."""
-    keep = set(typical_denial(monthly)[2])
+    """Largest denial code by denied amount over the WHOLE report period (user rule 5 Dec 2026; only the typical
+    denial rate card uses months 90+ days old). codes: rows (month_dt, code, amt).
+    Returns (code, % of RA Net, % of denied, amount) or None."""
+    keep = {m.month_dt for m in monthly}
     if not keep or not codes: return None
     tot = {}
     for r in codes:
