@@ -17,8 +17,9 @@ const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0
 const monthLabel = (m) => new Date(`${m}-01`).toLocaleDateString("en-GB", { month: "short", year: "2-digit" });
 
 // cycle colours (shared design brief)
-const C = { paid: "#006884", denied: "#b3412e", awaiting: "#e9c98a", pending: "#8a5d0b", ink: "#0b2c3c", overdue: "#e7a99c" };
-const SERIES = [{ key: "Paid", color: C.paid }, { key: "Denied", color: C.denied }, { key: "In progress", color: C.overdue }, { key: "Awaiting RA", color: C.awaiting }];
+const C = { paid: "#006884", denied: "#b3412e", awaiting: "#e9c98a", resub: "#c8963e", pending: "#8a5d0b", ink: "#0b2c3c", overdue: "#e7a99c" };
+const SERIES = [{ key: "Paid", color: C.paid }, { key: "Denied", color: C.denied }, { key: "In 21-day window", color: C.overdue }, { key: "Resubmitted, awaiting RA", color: C.resub }, { key: "Awaiting first RA", color: C.awaiting }];
+const win = (x) => Math.max(0, (x.in_progress || 0) - (x.resub_await || 0));
 const SHADOW = "shadow-[0_8px_30px_rgba(11,34,51,0.08)]";
 
 function presets() {
@@ -105,7 +106,7 @@ function Legend({ items }) {
 
 // One strip showing where the submitted amount is in the cycle
 function CycleStrip({ t }) {
-  const parts = [["Paid", t.paid, C.paid], ["Denied", t.denied, C.denied], ["In progress", t.in_progress || 0, C.overdue], ["Awaiting RA", t.awaiting, C.awaiting]];
+  const parts = [["Paid", t.paid, C.paid], ["Denied", t.denied, C.denied], ["In 21-day window", win(t), C.overdue], ["Resubmitted, awaiting RA", t.resub_await || 0, C.resub], ["Awaiting first RA", t.awaiting, C.awaiting]];
   return (
     <div className={`rounded-2xl bg-white p-5 sm:p-6 ${SHADOW}`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -117,7 +118,8 @@ function CycleStrip({ t }) {
           v > 0 ? <div key={k} title={`${k}: ${AED(v)}`} style={{ width: `${(v / t.net) * 100}%`, background: c }} /> : null
         )}
       </div>
-      <div className="mt-3"><Legend items={parts.map(([k, v, c]) => [k, c, pct(v, t.net)])} /></div>
+      {/* paid and denied are shares of the REMITTED amount (claims awaiting their RA have no outcome yet); the rest are shares of submitted */}
+      <div className="mt-3"><Legend items={parts.map(([k, v, c]) => [k, c, k === "Denied" || k === "Paid" ? `${pct(v, t.net - t.awaiting)} of remitted` : pct(v, t.net)])} /></div>
     </div>
   );
 }
@@ -219,7 +221,7 @@ export default function Dashboard() {
   const t = data?.total;
   const months = data?.months || [];
   const chart = months.map((m) => ({
-    month: monthLabel(m.month), Paid: m.paid, Denied: m.denied, "In progress": m.in_progress || 0, "Awaiting RA": m.awaiting,
+    month: monthLabel(m.month), Paid: m.paid, Denied: m.denied, "In 21-day window": win(m), "Resubmitted, awaiting RA": m.resub_await || 0, "Awaiting first RA": m.awaiting,
   }));
   const remitted = t ? t.full_n + t.part_n + t.den_n : 0;
   const sp = (k) => months.map((m) => Number(m[k] || 0));
@@ -243,7 +245,7 @@ export default function Dashboard() {
             <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-ghaf-200">Overview</p>
             <h1 className="mt-1 font-display text-3xl font-extrabold tracking-[-0.03em] sm:text-4xl">Claim cycle</h1>
             <p className="mt-2 text-sm text-white/70">
-              Claims by encounter date and where each one is now: paid, denied, in progress (resubmission awaiting its RA or inside the 21-day window) or still awaiting the RA.
+              Claims by encounter date and where each one is now: paid, denied, denied but still inside the 21-day resubmission window, resubmitted and awaiting the payer's RA, or never answered (awaiting the first RA).
             </p>
           </div>
           {data?.as_of && <p className="rounded-full bg-white/10 px-3 py-1 text-xs text-white/80">Figures as of {data.as_of}</p>}
@@ -278,9 +280,9 @@ export default function Dashboard() {
       <div className={`relative z-10 -mt-24 grid grid-cols-1 gap-4 px-3 transition-opacity sm:grid-cols-2 sm:px-5 xl:grid-cols-4 ${loading && t ? "opacity-60" : ""}`}>
         {t ? (<>
           <KpiTile label="Submitted (net)" amount={t.net} count={t.n} color={C.ink} spark={sp("net")} />
-          <KpiTile label="Paid" amount={t.paid} share={pct(t.paid, t.net) + " of submitted"} color={C.paid} spark={sp("paid")} />
-          <KpiTile label="Denied" amount={t.denied} share={pct(t.denied, t.net - t.awaiting) + " of remitted · AED " + Math.round(t.in_progress || 0).toLocaleString() + " in progress"} color={C.denied} spark={sp("denied")} />
-          <KpiTile label="Awaiting RA" amount={t.awaiting} count={t.await_n} share={pct(t.awaiting, t.net) + " of submitted"} color={C.pending} spark={sp("awaiting")} />
+          <KpiTile label="Paid" amount={t.paid} share={pct(t.paid, t.net - t.awaiting) + " of remitted"} color={C.paid} spark={sp("paid")} />
+          <KpiTile label="Denied" amount={t.denied} share={pct(t.denied, t.net - t.awaiting) + " of remitted · AED " + Math.round(win(t)).toLocaleString() + " still in 21-day window"} color={C.denied} spark={sp("denied")} />
+          <KpiTile label="Awaiting RA" amount={t.awaiting + (t.resub_await || 0)} share={`No RA yet AED ${Math.round(t.awaiting).toLocaleString()} (${(t.await_n || 0).toLocaleString()} claims) · Resubmitted AED ${Math.round(t.resub_await || 0).toLocaleString()} (${(t.resub_await_n || 0).toLocaleString()} claims)`} color={C.pending} spark={sp("awaiting")} />
         </>) : [0, 1, 2, 3].map((i) => (
           <div key={i} className={`h-[178px] animate-pulse rounded-2xl bg-white ${SHADOW}`} />
         ))}
@@ -328,7 +330,7 @@ export default function Dashboard() {
                   <StatusCard label="Fully paid" count={t.full_n} total={t.n} color={C.paid} />
                   <StatusCard label="Partially paid" count={t.part_n} total={t.n} color="#3f97ad" />
                   <StatusCard label="Fully denied" count={t.den_n} total={t.n} color={C.denied} />
-                  <StatusCard label="Awaiting RA" count={t.await_n} total={t.n} amount={t.awaiting} color={C.pending} />
+                  <StatusCard label="Awaiting first RA" count={t.await_n} total={t.n} amount={t.awaiting} color={C.pending} />
                   <StatusCard label="Overdue RA" count={t.overdue_n} total={t.n} amount={t.overdue} color={C.overdue}
                               hint="No RA 45+ days after submission" alert={!!t.overdue_n} />
                   <StatusCard label="Resubmitted" count={t.resub} total={t.n} color={C.ink} hint={`${remitted.toLocaleString()} claims remitted`} />

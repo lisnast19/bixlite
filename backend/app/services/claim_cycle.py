@@ -21,6 +21,8 @@ Rules (agreed 3 Dec 2026):
   final_rejection no resubmission, denied, window closed -> denial; OR reconciliation filed (tag 'reconciliation')
                   and answered (an RA dated on/after the reconciliation's submission date) and still denied -> the rest of the denial (10 Nov rule); denied never
                   exceeds the denial
+  partial resub  the part of a denial not resubmitted -> final_rejection once the window closes, else window_open /
+               outstanding (5 Dec 2026)
   outstanding  no RA -> net; reconciliation answered and denied -> 0; reconciliation filed -> min(recons net,
                denial); resubmission awaiting its RA -> min(resub net, denial); denied inside the window -> denial
 """
@@ -115,26 +117,31 @@ LANGUAGE sql STABLE AS $$
     SELECT a.*, CASE WHEN remitted THEN greatest(net - paid, 0) ELSE 0 END denial FROM a),
   c AS (
     SELECT b.*, recons_answered AND denial > 0 rf,
-           CASE WHEN resub_net > 0 AND ra_count >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END rr
+           CASE WHEN resub_net > 0 AND ra_count >= 2 AND denial > 0 THEN least(resub_net, denial) ELSE 0 END rr,
+           -- part of the denial NOT resubmitted (partial resubmission): final rejection once the window closes (5 Dec rule)
+           CASE WHEN NOT (recons_answered AND denial > 0) AND NOT has_recons AND resub_net > 0 AND denial > 0
+                THEN greatest(denial - least(resub_net, denial), 0) ELSE 0 END rem
     FROM b)
   SELECT facility_id, claim_id::text, enc0, date_trunc('month', enc0)::date, lid, remitted, orig_net, corr_net, ra_count, last_ra,
          has_recons, resub_net, recons_net, net, paid, CASE WHEN remitted THEN net ELSE 0 END, denial, w,
-         CASE WHEN rf THEN denial - rr WHEN resub_net = 0 AND denial > 0 AND NOT w THEN denial ELSE 0 END,
+         CASE WHEN rf THEN denial - rr WHEN resub_net = 0 AND denial > 0 AND NOT w THEN denial ELSE 0 END
+           + CASE WHEN NOT w THEN rem ELSE 0 END,
          rr,
-         CASE WHEN rf THEN denial WHEN resub_net = 0 AND denial > 0 AND NOT w THEN denial ELSE 0 END + CASE WHEN rf THEN 0 ELSE rr END,
+         CASE WHEN rf THEN denial WHEN resub_net = 0 AND denial > 0 AND NOT w THEN denial ELSE 0 END + CASE WHEN rf THEN 0 ELSE rr END
+           + CASE WHEN NOT w THEN rem ELSE 0 END,
          CASE WHEN rr > 0 AND NOT has_recons THEN rr ELSE 0 END,
-         CASE WHEN NOT rf AND resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END,
+         CASE WHEN NOT rf AND resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END + CASE WHEN w THEN rem ELSE 0 END,
          CASE WHEN NOT remitted THEN net
               WHEN rf THEN 0
               WHEN has_recons THEN greatest(least(recons_net, denial), 0)
               WHEN resub_net > 0 AND ra_count = 1 THEN greatest(least(resub_net, denial), 0)
-              WHEN resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END,
+              WHEN resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END + CASE WHEN w THEN rem ELSE 0 END,
          CASE WHEN NOT remitted THEN net ELSE 0 END,
          CASE WHEN NOT remitted THEN 0
               WHEN rf THEN 0
               WHEN has_recons THEN greatest(least(recons_net, denial), 0)
               WHEN resub_net > 0 AND ra_count = 1 THEN greatest(least(resub_net, denial), 0)
-              WHEN resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END,
+              WHEN resub_net = 0 AND denial > 0 AND w THEN denial ELSE 0 END + CASE WHEN w THEN rem ELSE 0 END,
          dcode, ddesc::text
   FROM c
 $$"""

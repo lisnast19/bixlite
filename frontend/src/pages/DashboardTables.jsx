@@ -172,8 +172,8 @@ function DenialRate({ k }) {
   const byAmt = mode === "amount";
   const v = byAmt ? k.denial_rate_amount_pct : k.denial_rate_count_pct;
   const sub = byAmt
-    ? `${currency(k.total_denial_amount)} denied of ${currency(k.total_net_amount)} net`
-    : `${number(k.denied_claims)} of ${number(k.claim_count)} claims have any unpaid amount`;
+    ? `${currency(k.total_denial_amount)} denied of ${currency(k.total_net_amount)} remitted`
+    : `${number(k.denied_claim_count)} of ${number(k.claim_count)} remitted claims have any unpaid amount`;
   return (
     <div className="gh-card flex flex-wrap items-center gap-4 p-4">
       <div>
@@ -188,7 +188,7 @@ function DenialRate({ k }) {
         ))}
       </div>
       <p className="w-full text-xs text-slate-400">
-        Other view: {byAmt ? `${k.denial_rate_count_pct}% of claims have any denial` : `${k.denial_rate_amount_pct}% of the money is denied`}.
+        Other view: {byAmt ? `${k.denial_rate_count_pct}% of remitted claims have any denial` : `${k.denial_rate_amount_pct}% of the remitted amount is denied`}.
       </p>
     </div>
   );

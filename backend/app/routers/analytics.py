@@ -689,9 +689,13 @@ def denials_report(
     denied = [r for r in claims if float(r["denied"]) > 0.005]
     total_denial_amount = sum(float(r["denied"]) for r in denied)
     # Denial rate = claims with an unpaid balance after RA / all claims (one row per claim)
-    denial_rate = round(len(denied) / len(claims) * 100, 2) if claims else 0
-    # Same rule as the Dashboard: denied AED / net AED of the same claims
-    total_net = sum(float(r["net"]) for r in claims)
+    # Denial rates are on REMITTED claims only (a claim still awaiting its RA can't be denied yet):
+    #   by amount = denied AED / net AED of remitted claims (same as the Dashboard's Denied card)
+    #   by count  = remitted claims with any unpaid amount / remitted claims
+    remitted = [r for r in claims if r["remitted"]]
+    total_net = sum(float(r["net"]) for r in remitted)
+    denied_remitted = sum(1 for r in remitted if float(r["denied"]) > 0.005)
+    denial_rate = round(denied_remitted / len(remitted) * 100, 2) if remitted else 0
     denial_rate_amount = round(total_denial_amount / total_net * 100, 2) if total_net > 0.005 else 0
 
     monthly_trend = [{"month": m, "amount": _r2(g["denied"]), "count": g["n"]}
@@ -721,8 +725,9 @@ def denials_report(
             "denial_rate_pct": denial_rate_amount,         # headline: by amount (matches Dashboard)
             "denial_rate_amount_pct": denial_rate_amount,
             "denial_rate_count_pct": denial_rate,          # claims with any unpaid balance / all claims
-            "claim_count": len(claims),
-            "total_net_amount": _r2(total_net),
+            "claim_count": len(remitted),                  # remitted claims (denominator of the count rate)
+            "denied_claim_count": denied_remitted,
+            "total_net_amount": _r2(total_net),            # net of remitted claims (denominator of the amount rate)
         },
         "monthly_trend": monthly_trend,
         "by_code": by_code,

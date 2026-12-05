@@ -35,6 +35,8 @@ WITH o AS (   -- the shared claim-cycle calculation (services/claim_cycle.py); m
     AND facility_id NOT IN (SELECT id FROM facilities WHERE facility_code = 'GHAF-001')),
 x AS (
   SELECT to_char(o.enc0, 'YYYY-MM') m, o.net, o.remitted, least(greatest(o.paid, 0), o.net) paid, o.denied, o.in_progress,
+         -- in progress split: resubmission / reconciliation sent and awaiting its RA vs denied inside the 21-day window
+         CASE WHEN o.has_recons OR o.resub_net > 0 THEN o.in_progress - o.window_open ELSE 0 END resub_await,
          coalesce(cl.resubmission_count, 0) > 0 OR cl.resubmission_type IS NOT NULL resub,
          CASE WHEN NOT o.remitted THEN current_date - cl.submission_date::date END age,
          -- SN 03/2019 3.9.4: emergency (encounter type with Emergency Room) RA due in 7 days, else 45 (3.9.1)
@@ -47,12 +49,12 @@ SELECT m, count(*) n, sum(net) net, count(*) FILTER (WHERE resub) resub,
        count(*) FILTER (WHERE NOT remitted) await_n,
        count(*) FILTER (WHERE NOT remitted AND age > sn_days) overdue_n,
        sum(paid) paid, sum(denied) FILTER (WHERE remitted) denied, sum(in_progress) in_progress,
-       sum(net) FILTER (WHERE NOT remitted) awaiting, sum(net) FILTER (WHERE NOT remitted AND age > sn_days) overdue
+       sum(net) FILTER (WHERE NOT remitted) awaiting, sum(resub_await) resub_await, count(*) FILTER (WHERE resub_await > 0.005) resub_await_n, sum(net) FILTER (WHERE NOT remitted AND age > sn_days) overdue
 FROM x GROUP BY 1 ORDER BY 1
 """
 
-COUNTS = ("n", "resub", "full_n", "part_n", "den_n", "await_n", "overdue_n")
-AMOUNTS = ("net", "paid", "denied", "in_progress", "awaiting", "overdue")
+COUNTS = ("n", "resub", "full_n", "part_n", "den_n", "await_n", "overdue_n", "resub_await_n")
+AMOUNTS = ("net", "paid", "denied", "in_progress", "awaiting", "overdue", "resub_await")
 
 
 @router.get("/cycle")

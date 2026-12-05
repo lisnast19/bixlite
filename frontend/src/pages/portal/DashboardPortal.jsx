@@ -238,7 +238,7 @@ export default function DashboardPortal() {
           <>
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <Kpi label="Submitted (net)" value={`AED ${compact(t.net)}`} sub={`${fmt(t.n)} claims`} color={C.ink} spark={submitted} />
-              <Kpi label="Paid" value={`AED ${compact(t.paid)}`} sub={`${t.net ? Math.round(100 * t.paid / t.net) : 0}% of submitted`} color={C.paid} spark={series("paid")} />
+              <Kpi label="Paid" value={`AED ${compact(t.paid)}`} sub={`${remitted ? (100 * t.paid / remitted).toFixed(1) : 0}% of remitted`} color={C.paid} spark={series("paid")} />
               <Kpi label="Denied" value={`AED ${compact(t.denied)}`} sub={`${remitted ? (100 * t.denied / remitted).toFixed(1) : 0}% of remitted`} color={C.denied} spark={series("denied")} />
               <Kpi label="Awaiting RA" value={`AED ${compact(t.awaiting)}`} sub={`${fmt(t.await_n)} claims`} color={C.pending} spark={series("awaiting")} />
             </div>
